@@ -2359,9 +2359,35 @@ public class Minescript {
     if (pressed) {
       KeyMapping.set(key, true);
       KeyMapping.click(key);
+      // Vanilla handles the screenshot key directly from the raw key press rather than through
+      // the key mapping's state, so simulate what a real press of the screenshot key does.
+      if (keyMappingName.equals(Minecraft.getInstance().options.keyScreenshot.getName())) {
+        takeScreenshot(null);
+      }
     } else {
       KeyMapping.set(key, false);
     }
+  }
+
+  /**
+   * Takes a screenshot like pressing the screenshot key (F2) does.
+   *
+   * <p>The screenshot is deferred to the start of the next frame because script functions can run
+   * in the middle of rendering (e.g. after the level is rendered but before the HUD), when the main
+   * render target holds an incomplete frame. It can also be called off the render thread.
+   *
+   * @param filename name of the file in the screenshots directory, or null for a timestamped name
+   */
+  private static void takeScreenshot(String filename) {
+    var minecraft = Minecraft.getInstance();
+    minecraft.schedule(
+        () ->
+            Screenshot.grab(
+                minecraft.gameDirectory,
+                filename,
+                minecraft.gameRenderer.mainRenderTarget(),
+                /* downScale= */ 1,
+                message -> minecraft.execute(() -> minecraft.showDebugChat(message))));
   }
 
   private static ScriptValue doPlayerAction(
@@ -2950,18 +2976,12 @@ public class Minescript {
                       "`screenshot` does not support filenames with `%s` character.",
                       File.separator));
             }
-            int length = filename.length();
-            if (length > 4 && !filename.substring(length - 4).toLowerCase().equals(".png")) {
+            if (!filename.toLowerCase().endsWith(".png")) {
               filename += ".png";
             }
           }
 
-          Screenshot.grab(
-              minecraft.gameDirectory,
-              filename,
-              minecraft.gameRenderer.mainRenderTarget(),
-              /* downScale= */ 1,
-              message -> job.log(message.getString()));
+          takeScreenshot(filename);
           return ScriptValue.TRUE;
         }
 

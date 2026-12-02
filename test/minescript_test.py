@@ -634,6 +634,107 @@ def screenshot_test():
 
 
 @test
+def screenshot_short_filename_test():
+  # ".png" is appended even to filenames of 4 characters or fewer.
+  minescript.screenshot("ss")
+  time.sleep(1)
+  expect_true(os.path.isfile(os.path.join("screenshots", "ss.png")))
+  expect_false(os.path.isfile(os.path.join("screenshots", "ss")))
+  os.remove(os.path.join("screenshots", "ss.png"))
+
+
+@test
+def screenshot_key_bind_test():
+  def list_screenshots():
+    return set(os.listdir("screenshots")) if os.path.isdir("screenshots") else set()
+
+  before = list_screenshots()
+  minescript.press_key_bind("key.screenshot", True)
+  minescript.press_key_bind("key.screenshot", False)
+  time.sleep(1)
+  new_files = list_screenshots() - before
+  expect_equal(1, len(new_files))
+  os.remove(os.path.join("screenshots", new_files.pop()))
+
+
+# Helpers for screenshot_includes_hud_test. They run in Pyjinn so that per-pixel Java calls stay
+# within the game process.
+screenshot_hud_helpers_source = r"""
+ImageIO = JavaClass("javax.imageio.ImageIO")
+File = JavaClass("java.io.File")
+Color = JavaClass("java.awt.Color")
+Minecraft = JavaClass("net.minecraft.client.Minecraft")
+Minescript = JavaClass("net.minescript.common.Minescript")
+
+# In game versions where Options has a hideGui field, the key for hiding the HUD (F1) toggles that
+# field from the raw key press rather than through the "key.toggleGui" key mapping. So toggle the
+# field directly, via reflection because Pyjinn doesn't support assigning Java fields. Returns False
+# if the field doesn't exist.
+def toggle_hide_gui_field():
+  options = Minecraft.getInstance().options
+  options_class = options.getClass()
+  mappings = Minescript.mappingsLoader.get()
+  if not mappings.getPrettyFieldNames(options_class).contains("hideGui"):
+    return False
+  field = options_class.getField(mappings.getRuntimeFieldName(options_class, "hideGui"))
+  field.setBoolean(options, not field.getBoolean(options))
+  return True
+
+# Counts pixels that differ between two screenshots in the bottom-center strip of the screen where
+# the hotbar is drawn.
+def count_different_hotbar_pixels(filename1, filename2):
+  image1 = ImageIO.read(File(filename1))
+  image2 = ImageIO.read(File(filename2))
+  width = image1.getWidth()
+  height = image1.getHeight()
+  num_sampled = 0
+  num_different = 0
+  for y in range(height - height // 25, height - 1, max(1, height // 200)):
+    for x in range(width // 2 - width // 8, width // 2 + width // 8, max(1, width // 64)):
+      c1 = Color(image1.getRGB(x, y))
+      c2 = Color(image2.getRGB(x, y))
+      num_sampled += 1
+      if max(abs(c1.getRed() - c2.getRed()), abs(c1.getGreen() - c2.getGreen()),
+             abs(c1.getBlue() - c2.getBlue())) > 40:
+        num_different += 1
+  return (num_sampled, num_different)
+"""
+
+@test
+def screenshot_includes_hud_test():
+  # Screenshots taken with the HUD hidden (F1) and shown should differ where the hotbar is drawn.
+  # This fails if screenshots are taken before the HUD is rendered into the frame.
+  timestamp = int(time.time())
+  no_hud = os.path.join("screenshots", f"screenshot_no_hud_{timestamp}.png")
+  with_hud = os.path.join("screenshots", f"screenshot_with_hud_{timestamp}.png")
+  with java.eval_pyjinn_script(screenshot_hud_helpers_source) as script:
+    toggle_hide_gui_field = script.get("toggle_hide_gui_field")
+    count_different_hotbar_pixels = script.get("count_different_hotbar_pixels")
+
+    def toggle_hud():
+      if not toggle_hide_gui_field():
+        minescript.press_key_bind("key.toggleGui", True)
+        minescript.press_key_bind("key.toggleGui", False)
+
+    toggle_hud()
+    try:
+      time.sleep(0.5) # Give the game time to render a frame without the HUD.
+      minescript.screenshot(os.path.basename(no_hud))
+      time.sleep(0.5)
+    finally:
+      toggle_hud()
+    time.sleep(0.5)
+    minescript.screenshot(os.path.basename(with_hud))
+    time.sleep(1)
+
+    num_sampled, num_different = count_different_hotbar_pixels(
+        os.path.abspath(no_hud), os.path.abspath(with_hud))
+  expect_gt(num_different, num_sampled // 5)
+  os.remove(no_hud)
+  os.remove(with_hud)
+
+
+@test
 def player_targeted_block_test():
   # Using the tick loop so state mutations are reflected in subsequent reads. By default, the render
   # loop can miss state updates.
