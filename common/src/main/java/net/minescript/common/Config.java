@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,6 +37,9 @@ public class Config {
   private static final Pattern CONFIG_LINE_RE = Pattern.compile("([^=]+)=(.*)");
   private static final Pattern DOUBLE_QUOTED_STRING_RE = Pattern.compile("\"(.*)\"");
   private static final Pattern CONFIG_AUTORUN_RE = Pattern.compile("autorun\\[(.*)\\]");
+  private static final Pattern CONFIG_JAVA_ACCESS_RE = Pattern.compile("java_access\\[(.*)\\]");
+  private static final Pattern CONFIG_JAVA_ACCESS_POLICY_RE =
+      Pattern.compile("java_access_policy\\[(.*)\\]");
   private static Gson GSON = new GsonBuilder().serializeNulls().create();
 
   private static final ImmutableList<String> VARIABLE_LIST =
@@ -63,13 +67,17 @@ public class Config {
   private final String minescriptDirName;
   private final Path absMinescriptDir;
   private final File file;
-  private long lastConfigLoadTime = 0;
+  private boolean hasLoadedConfig = false;
+  private long lastConfigModifiedTime = 0;
 
   private String pythonLocation;
   private final ImmutableList<String> builtinCommands;
   private final ImmutableSet<String> ignoreDirsForCompletions;
   private ScriptConfig scriptConfig;
+  private JavaAccessConfig javaAccessConfig;
   private final List<String> commands = new ArrayList<>();
+  private final Map<String, String> javaAccessPolicies = new LinkedHashMap<>();
+  private final List<String> loadErrors = new ArrayList<>();
 
   // Regex pattern for ignoring lines of output from stderr of Python scripts.
   private Pattern stderrChatIgnorePattern = Pattern.compile("^$");
@@ -104,10 +112,11 @@ public class Config {
       ImmutableList<String> builtinCommands,
       ImmutableSet<String> ignoreDirsForCompletions) {
     this.minescriptDirName = minescriptDirName;
-    this.absMinescriptDir = Paths.get(System.getProperty("user.dir"), minescriptDirName);
+    this.absMinescriptDir = Paths.get(System.getProperty("user.dir")).resolve(minescriptDirName);
     this.file = new File(Paths.get(minescriptDirName, configFileName).toString());
     this.builtinCommands = builtinCommands;
     this.ignoreDirsForCompletions = ignoreDirsForCompletions;
+    this.javaAccessConfig = new JavaAccessConfig(this.absMinescriptDir);
   }
 
   /**
@@ -119,16 +128,26 @@ public class Config {
     return file;
   }
 
-  /** Loads config from {@code minescript/config.txt} if the file has changed since last loaded. */
-  public void load() {
-    if (file.lastModified() < lastConfigLoadTime) {
-      return;
+  /**
+   * Loads config from {@code minescript/config.txt} if the file has changed since last loaded.
+   *
+   * @return {@code true} if the config file was loaded (or attempted to load), {@code false} if
+   *     skipped because the file has not changed since the last load.
+   */
+  public boolean load() {
+    long modifiedTime = file.lastModified();
+    if (hasLoadedConfig && modifiedTime == lastConfigModifiedTime) {
+      return false;
     }
 
-    lastConfigLoadTime = System.currentTimeMillis();
+    hasLoadedConfig = true;
+    lastConfigModifiedTime = modifiedTime;
     commands.clear();
+    javaAccessPolicies.clear();
+    loadErrors.clear();
     autorunCommands.clear();
     scriptConfig = new ScriptConfig(minescriptDirName, builtinCommands, ignoreDirsForCompletions);
+    javaAccessConfig = new JavaAccessConfig(absMinescriptDir);
 
     try (var reader = new BufferedReader(new FileReader(file.getPath()))) {
       String line;
@@ -179,23 +198,46 @@ public class Config {
             value = match.group(1);
           }
 
-          setValue(
+          setValueInternal(
               name,
               value,
               status -> {
                 if (status.success()) {
                   LOGGER.info(status.message());
                 } else {
-                  LOGGER.error("config.txt:{}: {}", lineNumWrapper[0], status.message());
+                  String error =
+                      String.format("config.txt:%d: %s", lineNumWrapper[0], status.message());
+                  LOGGER.error(error);
+                  loadErrors.add(error);
                 }
-              });
+              },
+              /* fromConfigFile= */ true);
         } else {
-          LOGGER.warn("config.txt:{}: unable parse config line: {}", lineNum, line);
+          String error =
+              String.format("config.txt:%d: unable to parse config line: %s", lineNum, line);
+          LOGGER.warn(error);
+          loadErrors.add(error);
         }
       }
+      if (continuedLine != null) {
+        String error =
+            String.format(
+                "config.txt:%d: unterminated multi-line entry: %s", lineNum, continuedLine.strip());
+        LOGGER.error(error);
+        loadErrors.add(error);
+      }
+      javaAccessConfig.validateBindings(
+          error -> {
+            String formatted = "config.txt: " + error;
+            LOGGER.error(formatted);
+            loadErrors.add(formatted);
+          });
     } catch (IOException e) {
-      LOGGER.error("Exception loading config file: {}", e);
+      String error = "Exception loading config file: " + e;
+      LOGGER.error("{}", error);
+      loadErrors.add(error);
     }
+    return true;
   }
 
   /**
@@ -205,6 +247,18 @@ public class Config {
    */
   public ScriptConfig scriptConfig() {
     return scriptConfig;
+  }
+
+  /** Returns the Java access policy configuration loaded from {@code config.txt}. */
+  public JavaAccessConfig javaAccessConfig() {
+    return javaAccessConfig;
+  }
+
+  /**
+   * Returns any errors recorded during the most recent {@link #load()} of {@code config.txt}.
+   */
+  public List<String> loadErrors() {
+    return List.copyOf(loadErrors);
   }
 
   /**
@@ -359,6 +413,15 @@ public class Config {
           String.format("autorun[%s]", worldName),
           String.join("\n", commands.stream().map(Message::value).collect(Collectors.toList())));
     }
+
+    for (var entry : javaAccessPolicies.entrySet()) {
+      consumer.accept(
+          String.format("java_access_policy[%s]", entry.getKey()), entry.getValue());
+    }
+    for (var binding : javaAccessConfig.bindings()) {
+      consumer.accept(
+          String.format("java_access[%s]", binding.rawPattern()), binding.rawSpec());
+    }
   }
 
   /**
@@ -428,10 +491,20 @@ public class Config {
               return String.join(
                   "\n", commands.stream().map(Message::value).collect(Collectors.toList()));
             }
-          } else {
-            throw new IllegalArgumentException(
-                String.format("Unrecognized config var: \"%s\"", name));
           }
+          var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
+          if (javaAccessPolicyMatch.matches()) {
+            String policyName = javaAccessPolicyMatch.group(1).trim();
+            String rawPolicy = javaAccessPolicies.get(policyName);
+            return rawPolicy == null ? "<null>" : rawPolicy;
+          }
+          var javaAccessMatch = CONFIG_JAVA_ACCESS_RE.matcher(name);
+          if (javaAccessMatch.matches()) {
+            String spec = javaAccessConfig.getBindingSpec(javaAccessMatch.group(1));
+            return spec == null ? "<null>" : spec;
+          }
+          throw new IllegalArgumentException(
+              String.format("Unrecognized config var: \"%s\"", name));
         }
     }
   }
@@ -453,6 +526,11 @@ public class Config {
    *     the operation.
    */
   public void setValue(String name, String value, Consumer<Status> out) {
+    setValueInternal(name, value, out, /* fromConfigFile= */ false);
+  }
+
+  private void setValueInternal(
+      String name, String value, Consumer<Status> out, boolean fromConfigFile) {
     switch (name) {
       case "python":
         final String python;
@@ -639,6 +717,39 @@ public class Config {
               commandList.add(command);
             }
             reportInfo(out, "Added autorun command `{}` for `{}`", command, worldName);
+            break;
+          }
+          var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
+          if (javaAccessPolicyMatch.matches()) {
+            if (!fromConfigFile) {
+              reportError(out, "Config var '{}' can only be set in config.txt", name);
+              break;
+            }
+            String policyName = javaAccessPolicyMatch.group(1).trim();
+            try {
+              var policyConfig = GSON.fromJson(value, JavaAccessConfig.PolicyConfig.class);
+              javaAccessConfig.addPolicy(policyName, policyConfig);
+              javaAccessPolicies.put(policyName, value);
+              reportInfo(out, "Configured java_access_policy[{}]", policyName);
+            } catch (Exception e) {
+              reportError(
+                  out, "Failed to configure java_access_policy[{}]: {}", policyName, e.toString());
+            }
+            break;
+          }
+          var javaAccessMatch = CONFIG_JAVA_ACCESS_RE.matcher(name);
+          if (javaAccessMatch.matches()) {
+            if (!fromConfigFile) {
+              reportError(out, "Config var '{}' can only be set in config.txt", name);
+              break;
+            }
+            String pattern = javaAccessMatch.group(1);
+            try {
+              javaAccessConfig.addBinding(pattern, value);
+              reportInfo(out, "Configured java_access[{}] = \"{}\"", pattern, value);
+            } catch (Exception e) {
+              reportError(out, "Failed to configure java_access[{}]: {}", pattern, e.toString());
+            }
           } else {
             reportError(out, "Unrecognized config var: {}", name);
           }

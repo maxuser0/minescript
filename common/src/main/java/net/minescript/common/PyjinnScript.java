@@ -16,6 +16,7 @@ import java.util.stream.Collectors;
 import net.minescript.common.mappings.NameMappings;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.Script;
 import org.pyjinn.parser.PyjinnParser;
 
@@ -58,6 +59,9 @@ public class PyjinnScript {
         callback.function.call(callback.env, scriptValue.get());
       } catch (Exception e) {
         ScriptExceptionHandler.reportException(systemMessageQueue, e);
+        if (ScriptExceptionHandler.containsJavaAccessDenied(e)) {
+          callback.env.script().exit(1);
+        }
       }
       return true;
     }
@@ -185,12 +189,19 @@ public class PyjinnScript {
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
+    String fallbackName =
+        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    var accessPolicy =
+        config
+            .javaAccessConfig()
+            .createPolicyForScript(boundCommand.scriptPath(), fallbackName, systemMessageQueue);
     var script =
         loadScript(
             boundCommand.command(),
             scriptCode,
             config.scriptConfig().pyjinnImportPath(),
-            nameMappings);
+            nameMappings,
+            accessPolicy);
     var job =
         new PyjinnJob(
             jobId,
@@ -292,6 +303,17 @@ public class PyjinnScript {
       ImmutableList<FilePattern> pyjinnImportPath,
       NameMappings nameMappings)
       throws Exception {
+    return loadScript(
+        argv, scriptCode, pyjinnImportPath, nameMappings, JavaAccessPolicy.allowAll());
+  }
+
+  public static Script loadScript(
+      String[] argv,
+      String scriptCode,
+      ImmutableList<FilePattern> pyjinnImportPath,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy)
+      throws Exception {
     final String scriptFilename;
     if (argv[0].toLowerCase().endsWith(".pyj")) {
       scriptFilename = argv[0];
@@ -301,14 +323,16 @@ public class PyjinnScript {
 
     var moduleHandler = new MinescriptModuleHandler(pyjinnImportPath);
     var script =
-        new Script(
-            scriptFilename,
-            PyjinnScript.class.getClassLoader(),
-            moduleHandler,
-            nameMappings::getRuntimeClassName,
-            nameMappings::getPrettyClassName,
-            nameMappings::getRuntimeFieldName,
-            nameMappings::getRuntimeMethodNames);
+        Script.builder()
+            .filename(scriptFilename)
+            .classLoader(PyjinnScript.class.getClassLoader())
+            .moduleHandler(moduleHandler)
+            .toRuntimeClassName(nameMappings::getRuntimeClassName)
+            .toPrettyClassName(nameMappings::getPrettyClassName)
+            .toRuntimeFieldName(nameMappings::getRuntimeFieldName)
+            .toRuntimeMethodNames(nameMappings::getRuntimeMethodNames)
+            .accessPolicy(accessPolicy)
+            .build();
 
     script.vars.__setitem__("sys_version", Script.versionInfo().toString());
     script.vars.__setitem__("sys_argv", argv);
