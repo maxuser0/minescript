@@ -3,8 +3,12 @@
 
 package net.minescript.common;
 
+import java.lang.reflect.InvocationTargetException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.pyjinn.interpreter.JavaAccessDeniedException;
+import org.pyjinn.interpreter.JavaAccessPolicy;
+import org.pyjinn.interpreter.PyjException;
 import org.pyjinn.interpreter.Script;
 
 class ScriptExceptionHandler {
@@ -21,6 +25,66 @@ class ScriptExceptionHandler {
         "Script exception in job %s:\n %s"
             .formatted(jobSummary, prettyPrintScriptException(e, /* toplevelException= */ true)));
     LOGGER.error("Script exception in job %s:".formatted(jobSummary), e);
+  }
+
+  /**
+   * Formats a {@link JavaAccessPolicy.AccessRequest} as a copy-pasteable {@code allow ...} rule
+   * string suitable for a {@code java_access_policy} JSON block in {@code config.txt}.
+   */
+  public static String formatAllowRule(JavaAccessPolicy.AccessRequest request) {
+    return "allow " + formatAccessTarget(request);
+  }
+
+  private static String formatAccessTarget(JavaAccessPolicy.AccessRequest request) {
+    return switch (request.kind()) {
+      case CONSTRUCTOR -> request.prettyClassName() + "::new";
+      case METHOD, FIELD -> request.prettyClassName() + "::" + request.memberName();
+      case CLASS, PROXY -> request.prettyClassName();
+    };
+  }
+
+  /**
+   * Reports a deduplicated audit-mode access denial to the user chat and {@code latest.log} with a
+   * ready-to-copy {@code "allow ..."} rule for {@code config.txt}.
+   */
+  public static void reportJavaAccessAudit(
+      SystemMessageQueue systemMessageQueue,
+      String scriptName,
+      String policyLabel,
+      JavaAccessPolicy.AccessRequest request,
+      String allowRule) {
+    String message =
+        "[java_access audit] %s (%s): would deny %s %s — to allow in config.txt: \"%s\""
+            .formatted(
+                scriptName, policyLabel, request.kind(), formatAccessTarget(request), allowRule);
+    if (systemMessageQueue != null) {
+      systemMessageQueue.logUserInfo("{}", message);
+    } else {
+      LOGGER.warn("{}", message);
+    }
+  }
+
+  /** Returns true if {@code t} is or wraps a {@link JavaAccessDeniedException}. */
+  static boolean containsJavaAccessDenied(Throwable t) {
+    Throwable current = t;
+    while (current != null) {
+      if (current instanceof JavaAccessDeniedException) {
+        return true;
+      }
+      final Throwable next;
+      if (current instanceof PyjException pe && pe.thrown instanceof Throwable thrown) {
+        next = thrown;
+      } else if (current instanceof InvocationTargetException ite) {
+        next = ite.getTargetException();
+      } else {
+        next = current.getCause();
+      }
+      if (next == current) {
+        break;
+      }
+      current = next;
+    }
+    return false;
   }
 
   private static String prettyPrintScriptException(Throwable e, boolean toplevelException) {
@@ -41,10 +105,17 @@ class ScriptExceptionHandler {
     }
 
     Throwable cause = e.getCause();
+    if (cause == null && e instanceof PyjException pe && pe.thrown instanceof Throwable thrown) {
+      cause = thrown;
+    }
     if (cause == null) {
       // Print the exception message for only the root cause.
       if (e instanceof Script.InterpreterException interpreterException) {
         out.append(interpreterException.getShortMessage());
+      } else if (e instanceof JavaAccessDeniedException denied) {
+        out.append(denied.toString());
+        out.append(
+            "\n  To allow in config.txt: \"%s\"".formatted(formatAllowRule(denied.request())));
       } else {
         out.append(e.toString());
       }
