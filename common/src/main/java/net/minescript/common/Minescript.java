@@ -886,11 +886,20 @@ public class Minescript {
 
   public static Script loadPyjinnScript(List<String> scriptCommand, String scriptCode)
       throws Exception {
+    String[] argv = scriptCommand.toArray(String[]::new);
+    String scriptName = argv.length > 0 ? argv[0] : "<stdin>";
+    String normalizedScriptName =
+        scriptName.toLowerCase().endsWith(".pyj") ? scriptName : scriptName + ".pyj";
+    var accessPolicy =
+        config
+            .javaAccessConfig()
+            .createPolicyForScript(/* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
     return PyjinnScript.loadScript(
-        scriptCommand.toArray(String[]::new),
+        argv,
         scriptCode,
         config.scriptConfig().pyjinnImportPath(),
-        mappingsLoader.get());
+        mappingsLoader.get(),
+        accessPolicy);
   }
 
   private static boolean checkMinescriptDir() {
@@ -1095,7 +1104,9 @@ public class Minescript {
       }
 
       // Check if config needs to be reloaded.
-      config.load();
+      if (config.load()) {
+        reportConfigLoadErrors();
+      }
 
       List<Token> tokens = parseCommand(commandLine);
 
@@ -2444,9 +2455,27 @@ public class Minescript {
     eventDispatcher.addListener(jobOpId, listenerArgs, listener);
   }
 
+  /**
+   * Executes a Minescript command (if prefixed with {@code \}) or a Minecraft command.
+   *
+   * <p>Exposed separately from {@link #call} so Pyjinn {@code JavaAccessRules} policies can allow
+   * or deny {@code net.minescript.common.Minescript::execute} independently.
+   */
+  public static void execute(String command) {
+    if (command.startsWith("\\")) {
+      runMinescriptCommand(command.substring(1));
+    } else {
+      processMinecraftCommand(command.startsWith("/") ? command.substring(1) : command);
+    }
+  }
+
   /** Call script function. Intended as a helper for Pyjinn scripts. */
   public static Object call(JobControl job, long funcCallId, String function, List<?> args)
       throws Exception {
+    if ("execute".equals(function)) {
+      throw new IllegalArgumentException(
+          "Minescript.call() does not support 'execute'; use Minescript.execute() instead");
+    }
     var functionCall = new ScriptFunctionCall(function, args);
     if (runNoReturnScriptFunction(functionCall)) {
       return null;
@@ -3088,12 +3117,7 @@ public class Minescript {
       case "execute":
         {
           args.expectArgs("command");
-          String command = args.getString(0);
-          if (command.startsWith("\\")) {
-            runMinescriptCommand(command.substring(1));
-          } else {
-            processMinecraftCommand(command.startsWith("/") ? command.substring(1) : command);
-          }
+          execute(args.getString(0));
           return true;
         }
 
@@ -3975,12 +3999,19 @@ public class Minescript {
       if (!autorunHandled.getAndSet(true) && worldName != null) {
         systemMessageQueue.clear();
         config.load();
+        reportConfigLoadErrors();
         handleAutorun(worldName);
       }
 
       if (player != null && (!systemMessageQueue.isEmpty() || !jobs.getMap().isEmpty())) {
         processMessageQueue(true /* processSystemMessages */, job -> job.tickQueue().poll());
       }
+    }
+  }
+
+  private static void reportConfigLoadErrors() {
+    for (String error : config.loadErrors()) {
+      systemMessageQueue.logUserError("{}", error);
     }
   }
 
