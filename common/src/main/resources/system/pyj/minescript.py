@@ -66,7 +66,7 @@ def execute(command: str):
 
   Since: v2.1
   """
-  return __mcall__("execute", [command])
+  Minescript.execute(command)
 
 
 def echo(*messages):
