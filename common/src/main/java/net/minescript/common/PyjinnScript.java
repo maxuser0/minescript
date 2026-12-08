@@ -195,6 +195,31 @@ public class PyjinnScript {
         config
             .javaAccessConfig()
             .createPolicyForScript(boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
     var script =
         loadScript(
             boundCommand.command(),
