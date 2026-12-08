@@ -14,6 +14,7 @@ import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -40,7 +42,7 @@ public class JavaAccessConfig {
 
   private static final boolean IS_CASE_INSENSITIVE_OS = isCaseInsensitiveOs();
   private static final String AUDIT_PREFIX = "audit:";
-  private static final String PYJ_EXTENSION = ".pyj";
+  private static final List<String> DEFAULT_SCRIPT_EXTENSIONS = List.of(".pyj", ".py");
 
   private static final JavaAccessRules FAIL_CLOSED_RULES =
       JavaAccessRules.builder().denyAll().onDeniedThrowOutOfScript().build();
@@ -156,17 +158,17 @@ public class JavaAccessConfig {
       return policyNames;
     }
 
-    boolean matches(String scriptId, String scriptIdWithoutPyj) {
+    boolean matches(String scriptId, String scriptIdWithoutExt) {
       return switch (tier) {
         case CATCH_ALL -> true;
         case EXACT ->
             equalsPath(normalizedPattern, scriptId)
-                || (scriptIdWithoutPyj != null && equalsPath(normalizedPattern, scriptIdWithoutPyj));
+                || (scriptIdWithoutExt != null && equalsPath(normalizedPattern, scriptIdWithoutExt));
         case GLOB ->
             globRegex.matcher(scriptId).matches()
                 || (!hasExplicitExtension
-                    && scriptIdWithoutPyj != null
-                    && globRegex.matcher(scriptIdWithoutPyj).matches());
+                    && scriptIdWithoutExt != null
+                    && globRegex.matcher(scriptIdWithoutExt).matches());
       };
     }
 
@@ -263,11 +265,19 @@ public class JavaAccessConfig {
   }
 
   private final Path absMinescriptDir;
+  private final Supplier<? extends Collection<String>> scriptExtensionsSupplier;
   private final Map<String, PolicyDefinition> policies = new LinkedHashMap<>();
   private final List<ScriptBinding> bindings = new ArrayList<>();
 
   public JavaAccessConfig(Path absMinescriptDir) {
+    this(absMinescriptDir, () -> DEFAULT_SCRIPT_EXTENSIONS);
+  }
+
+  public JavaAccessConfig(
+      Path absMinescriptDir, Supplier<? extends Collection<String>> scriptExtensionsSupplier) {
     this.absMinescriptDir = Objects.requireNonNull(absMinescriptDir, "absMinescriptDir");
+    this.scriptExtensionsSupplier =
+        Objects.requireNonNull(scriptExtensionsSupplier, "scriptExtensionsSupplier");
   }
 
   /**
@@ -495,11 +505,11 @@ public class JavaAccessConfig {
     }
 
     String scriptId = resolveScriptId(scriptPath, fallbackName);
-    String scriptIdWithoutPyj = stripPyjExtension(scriptId);
+    String scriptIdWithoutExt = stripScriptExtension(scriptId);
 
     ScriptBinding best = null;
     for (var binding : bindings) {
-      if (binding.matches(scriptId, scriptIdWithoutPyj)) {
+      if (binding.matches(scriptId, scriptIdWithoutExt)) {
         if (best == null || binding.comparePriorityTo(best) > 0) {
           best = binding;
         }
@@ -672,17 +682,23 @@ public class JavaAccessConfig {
     return normalized;
   }
 
-  private static String stripPyjExtension(String path) {
-    if (path.length() > PYJ_EXTENSION.length()
-        && path.regionMatches(
-            /* ignoreCase= */ true,
-            path.length() - PYJ_EXTENSION.length(),
-            PYJ_EXTENSION,
-            0,
-            PYJ_EXTENSION.length())) {
-      return path.substring(0, path.length() - PYJ_EXTENSION.length());
+  private String stripScriptExtension(String path) {
+    Collection<String> extensions = scriptExtensionsSupplier.get();
+    if (extensions == null) {
+      return null;
     }
-    return null;
+    String bestMatch = null;
+    for (String ext : extensions) {
+      if (ext != null
+          && !ext.isEmpty()
+          && path.length() > ext.length()
+          && (bestMatch == null || ext.length() > bestMatch.length())
+          && path.regionMatches(
+              /* ignoreCase= */ true, path.length() - ext.length(), ext, 0, ext.length())) {
+        bestMatch = ext;
+      }
+    }
+    return bestMatch == null ? null : path.substring(0, path.length() - bestMatch.length());
   }
 
   private static boolean hasExplicitExtension(String normalizedPattern) {
