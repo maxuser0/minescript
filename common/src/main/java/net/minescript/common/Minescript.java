@@ -3816,6 +3816,9 @@ public class Minescript {
           return Optional.of(new JsonPrimitive(object == null ? "null" : object.toString()));
         }
 
+      case "java_unbox":
+        return Optional.of(javaUnbox(job.objects, args));
+
       case "java_assign":
         {
           args.expectArgs("dest", "source");
@@ -3880,6 +3883,9 @@ public class Minescript {
           return Optional.of(new JsonPrimitive(job.objects.retain(script)));
         }
 
+      case "pyj_call_method":
+        return Optional.of(pyjCallMethod(job.objects, args));
+
       case "flush":
         args.expectSize(0);
         return OPTIONAL_JSON_TRUE;
@@ -3940,6 +3946,94 @@ public class Minescript {
   private record ClassConstructor(Class<?> type) {}
 
   private record ClassMember(Class<?> type, String name) {}
+
+  /**
+   * Unboxes a Java object handle if it holds {@code null}, {@link Boolean}, {@link Integer},
+   * {@link Float}, {@link Double}, or {@link String}, without invoking {@code toString()} or
+   * reflection on arbitrary objects.
+   */
+  static JsonElement javaUnbox(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    if (args.size() < 1 || args.size() > 2) {
+      throw new IllegalArgumentException(
+          "java_unbox expects 1 or 2 args (target[, release]) but got " + args.size());
+    }
+    long id = args.getStrictLong(0);
+    boolean releaseIfUnboxed = args.size() == 2 && args.getBoolean(1);
+    Object object = objects.getById(id);
+    final String typeTag;
+    final JsonElement value;
+    if (object == null) {
+      typeTag = "null";
+      value = JsonNull.INSTANCE;
+    } else if (object instanceof Boolean b) {
+      typeTag = "bool";
+      value = new JsonPrimitive(b);
+    } else if (object instanceof Integer i) {
+      typeTag = "int";
+      value = new JsonPrimitive(i);
+    } else if (object instanceof Float f) {
+      typeTag = "float";
+      value = Float.isFinite(f) ? new JsonPrimitive(f) : new JsonPrimitive(f.toString());
+    } else if (object instanceof Double d) {
+      typeTag = "double";
+      value = Double.isFinite(d) ? new JsonPrimitive(d) : new JsonPrimitive(d.toString());
+    } else if (object instanceof String s) {
+      typeTag = "str";
+      value = new JsonPrimitive(s);
+    } else {
+      return JsonNull.INSTANCE;
+    }
+    if (releaseIfUnboxed && id != 0) {
+      objects.releaseById(id);
+    }
+    var result = new JsonArray();
+    result.add(typeTag);
+    result.add(value);
+    return result;
+  }
+
+  /**
+   * Invokes a dynamic method on a {@link Script.PyjObject} handle without exposing {@link
+   * Script.PyjObject#UNDEFINED_RESULT} or requiring {@code Object.equals} reflection in Python.
+   *
+   * <p>Returns {@link JsonNull#INSTANCE} if the method is undefined on the target Pyjinn object, or
+   * a 1-element JSON array containing the retained Java handle (or {@code 0} for {@code null}) of
+   * the return value.
+   */
+  static JsonElement pyjCallMethod(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args)
+      throws Exception {
+    if (args.size() < 3) {
+      throw new IllegalArgumentException(
+          "pyj_call_method expects at least 3 args (target, script_env, method_name, *args) but"
+              + " got "
+              + args.size());
+    }
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.PyjObject pyjObject)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to pyj_call_method to be a Script.PyjObject handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    Object envObj = objects.getById(args.getStrictLong(1));
+    if (envObj != null && !(envObj instanceof Script.Environment)) {
+      throw new IllegalArgumentException(
+          "Expected second arg to pyj_call_method to be a Script.Environment handle or null but"
+              + " got "
+              + envObj.getClass().getName());
+    }
+    String methodName = args.getString(2);
+    Object[] params = new Object[args.size() - 3];
+    for (int i = 0; i < params.length; ++i) {
+      params[i] = objects.getById(args.getStrictLong(i + 3));
+    }
+    Object result = pyjObject.callMethod((Script.Environment) envObj, methodName, params);
+    if (result == Script.PyjObject.UNDEFINED_RESULT) {
+      return JsonNull.INSTANCE;
+    }
+    var out = new JsonArray();
+    out.add(result == null ? 0L : objects.retain(result));
+    return out;
+  }
 
   public static void handleAutorun(String worldName) {
     LOGGER.info("Handling autorun for world `{}`", worldName);
