@@ -147,7 +147,8 @@ public class Config {
     loadErrors.clear();
     autorunCommands.clear();
     scriptConfig = new ScriptConfig(minescriptDirName, builtinCommands, ignoreDirsForCompletions);
-    javaAccessConfig = new JavaAccessConfig(absMinescriptDir);
+    javaAccessConfig =
+        new JavaAccessConfig(absMinescriptDir, scriptConfig::configuredFileExtensions);
 
     try (var reader = new BufferedReader(new FileReader(file.getPath()))) {
       String line;
