@@ -66,10 +66,15 @@ class ScriptExceptionHandler {
 
   /** Returns true if {@code t} is or wraps a {@link JavaAccessDeniedException}. */
   static boolean containsJavaAccessDenied(Throwable t) {
+    return findJavaAccessDenied(t) != null;
+  }
+
+  /** Unwraps and returns the first {@link JavaAccessDeniedException} in {@code t}, or null. */
+  static JavaAccessDeniedException findJavaAccessDenied(Throwable t) {
     Throwable current = t;
     while (current != null) {
-      if (current instanceof JavaAccessDeniedException) {
-        return true;
+      if (current instanceof JavaAccessDeniedException denied) {
+        return denied;
       }
       final Throwable next;
       if (current instanceof PyjException pe && pe.thrown instanceof Throwable thrown) {
@@ -84,7 +89,7 @@ class ScriptExceptionHandler {
       }
       current = next;
     }
-    return false;
+    return null;
   }
 
   private static String prettyPrintScriptException(Throwable e, boolean toplevelException) {
