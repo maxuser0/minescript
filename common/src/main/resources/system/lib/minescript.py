@@ -2517,12 +2517,14 @@ def java_new_instance(ctor: JavaHandle, *args: List[JavaHandle]) -> JavaHandle:
 
 java_new_instance = ScriptFunction("java_new_instance", java_new_instance)
 
-def java_member(clazz: JavaHandle, name: str) -> JavaHandle:
+def java_member(clazz: JavaHandle, name: str, of_instance: bool = False) -> JavaHandle:
   """Gets Java member(s) matching `name`.
 
   Args:
-    clazz: Java class handle returned from `java_class` to look up member within
+    clazz: Java class handle returned from `java_class` (or Java object instance handle when
+      `of_instance=True`) to look up member within
     name: name of member to look up within `clazz`
+    of_instance: if `True`, inspect `clazz.getClass()` instead of treating `clazz` as a `Class<?>`
 
   Returns:
     Java member object for use with `java_access_field` or `java_call_method`.
@@ -2531,7 +2533,7 @@ def java_member(clazz: JavaHandle, name: str) -> JavaHandle:
 
   Since: v4.0
   """
-  return (clazz, name)
+  return (clazz, name, True) if of_instance else (clazz, name)
 
 java_member = ScriptFunction("java_member", java_member)
 
@@ -2573,12 +2575,12 @@ def java_call_method(target: JavaHandle, method: JavaHandle, *args: List[JavaHan
 java_call_method = ScriptFunction("java_call_method", java_call_method)
 
 def pyj_call_method(
-    target: JavaHandle, script_env: JavaHandle, method_name: str, *args: JavaHandle):
+    target: JavaHandle, script: JavaHandle, method_name: str, *args: JavaHandle):
   """Invokes a dynamic method on a Pyjinn `Script.PyjObject` handle.
 
   Args:
     target: Java object handle referencing a `Script.PyjObject`
-    script_env: Java object handle referencing the `Script.Environment` (or `0` for `null`)
+    script: Java object handle referencing the owning `Script` (or `0` for `null`)
     method_name: name of the Pyjinn method to invoke
     args: handles to Java objects to pass as method params
 
@@ -2591,9 +2593,126 @@ def pyj_call_method(
 
   Since: v5.1
   """
-  return (target, script_env, method_name, *args)
+  return (target, script, method_name, *args)
 
 pyj_call_method = ScriptFunction("pyj_call_method", pyj_call_method)
+
+def pyj_script_get(script: JavaHandle, name: str) -> JavaHandle:
+  """Gets a global variable from a Pyjinn `Script` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (script, name)
+
+pyj_script_get = ScriptFunction("pyj_script_get", pyj_script_get)
+
+def pyj_script_set(script: JavaHandle, name: str, value: JavaHandle):
+  """Sets a global variable on a Pyjinn `Script` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (script, name, value)
+
+pyj_script_set = ScriptFunction("pyj_script_set", pyj_script_set)
+
+def pyj_script_exit(script: JavaHandle, exit_code: int = None):
+  """Exits a Pyjinn `Script` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (script,) if exit_code is None else (script, exit_code)
+
+pyj_script_exit = ScriptFunction("pyj_script_exit", pyj_script_exit)
+
+def pyj_getattr(target: JavaHandle, name: str):
+  """Looks up a dynamic attribute in a `Script.PyjObject`'s `__dict__`.
+
+  Returns a 1-element list `[result_handle]` if present (where `0` represents `null`), or `None`
+  if not present.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, name)
+
+pyj_getattr = ScriptFunction("pyj_getattr", pyj_getattr)
+
+def pyj_call(
+    callable: JavaHandle,
+    script: JavaHandle,
+    args: List[JavaHandle],
+    kwargs: Dict[str, JavaHandle] = None) -> JavaHandle:
+  """Invokes a Pyjinn `Script.Function` handle with positional and optional keyword arg handles.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (callable, script, args) if kwargs is None else (callable, script, args, kwargs)
+
+pyj_call = ScriptFunction("pyj_call", pyj_call)
+
+def pyj_len(target: JavaHandle) -> int:
+  """Returns `__len__()` for a Pyjinn `Script.Lengthable` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target,)
+
+pyj_len = ScriptFunction("pyj_len", pyj_len)
+
+def pyj_getitem(target: JavaHandle, key: JavaHandle) -> JavaHandle:
+  """Returns `__getitem__(key)` handle for a Pyjinn `Script.ItemGetter` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, key)
+
+pyj_getitem = ScriptFunction("pyj_getitem", pyj_getitem)
+
+def pyj_contains(target: JavaHandle, element: JavaHandle) -> bool:
+  """Returns `__contains__(element)` for a Pyjinn `Script.ItemContainer` handle.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, element)
+
+pyj_contains = ScriptFunction("pyj_contains", pyj_contains)
+
+def pyj_tuple(*elements: JavaHandle) -> JavaHandle:
+  """Constructs a Pyjinn `Script.PyjTuple` handle from Java object handles.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return elements
+
+pyj_tuple = ScriptFunction("pyj_tuple", pyj_tuple)
+
+def pyj_list(*elements: JavaHandle) -> JavaHandle:
+  """Constructs a Pyjinn `Script.PyjList` handle from Java object handles.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return elements
+
+pyj_list = ScriptFunction("pyj_list", pyj_list)
 
 def java_call_script_function(
     func_name: Union[str, JavaHandle], *args: List[JavaHandle]) -> JavaHandle:
@@ -2647,7 +2766,8 @@ def java_new_array(element_type: JavaHandle, *elements: List[JavaHandle]) -> Jav
   """Creates a new Java array of the given element type with the given elements.
 
   Args:
-    element_type: handle to Java class (Class<?>) to use for the new array's type
+    element_type: handle to Java class (Class<?>) to use for the new array's type, or `0` for
+      `java.lang.Object`
     elements: handles to Java objects to populate the new array
 
   Returns:
@@ -2691,6 +2811,17 @@ def java_unbox(target: JavaHandle, release: bool = False):
 
 java_unbox = ScriptFunction("java_unbox", java_unbox)
 
+def java_type_info(target: JavaHandle, as_class: bool = False) -> Dict[str, Any]:
+  """Returns type metadata for a Java object (or `Class<?>` when `as_class=True`).
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, True) if as_class else (target,)
+
+java_type_info = ScriptFunction("java_type_info", java_type_info)
+
 def java_assign(dest: JavaHandle, source: JavaHandle):
   """Reassigns `dest` to reference the object referenced by `source`.
 
@@ -2705,16 +2836,17 @@ def java_assign(dest: JavaHandle, source: JavaHandle):
 
 java_assign = ScriptFunction("java_assign", java_assign)
 
-def java_field_names(clazz: JavaHandle) -> List[str]:
+def java_field_names(clazz: JavaHandle, of_instance: bool = False) -> List[str]:
   """Returns a list of fields names for the class referenced by handle `clazz`.
 
-  If mappings are installed, official field names are returned.
+  If `of_instance` is `True`, inspects `clazz.getClass()` instead of treating `clazz` as a
+  `Class<?>`. If mappings are installed, official field names are returned.
 
   Compatibility: Python only.
 
   Since: v5.0
   """
-  return (clazz,)
+  return (clazz, True) if of_instance else (clazz,)
 
 java_field_names = ScriptFunction("java_field_names", java_field_names)
 

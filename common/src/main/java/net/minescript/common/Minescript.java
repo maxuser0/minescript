@@ -14,6 +14,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonPrimitive;
 import com.mojang.blaze3d.platform.InputConstants;
@@ -33,6 +34,7 @@ import java.nio.file.Paths;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -3654,13 +3656,7 @@ public class Minescript {
         }
 
       case "java_member":
-        {
-          args.expectSize(2);
-          var type = (Class<?>) job.objects.getById(args.getStrictLong(0));
-          String memberName = args.getString(1);
-          var classMember = new ClassMember(type, memberName);
-          return Optional.of(new JsonPrimitive(job.objects.retain(classMember)));
-        }
+        return Optional.of(javaMember(job.objects, args));
 
       case "java_call_method":
         {
@@ -3763,67 +3759,7 @@ public class Minescript {
         }
 
       case "java_new_array":
-        {
-          if (args.size() == 0) {
-            throw new IllegalArgumentException("java_new_array has 1 required arg but got no args");
-          }
-          Object argId0 = job.objects.getById(args.getStrictLong(0));
-          if (argId0 instanceof Class<?> clazz) {
-            int arraySize = args.size() - 1;
-            Object specificArray = Array.newInstance(clazz, arraySize);
-            if (clazz.isPrimitive()) {
-              if (clazz == byte.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setByte(
-                      specificArray, i, (Byte) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == int.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setInt(
-                      specificArray, i, (Integer) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == long.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setLong(
-                      specificArray, i, (Long) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == float.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setFloat(
-                      specificArray, i, (Float) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == double.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setDouble(
-                      specificArray, i, (Double) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == char.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setChar(
-                      specificArray, i, (Character) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else if (clazz == short.class) {
-                for (int i = 0; i < arraySize; ++i) {
-                  Array.setShort(
-                      specificArray, i, (Short) job.objects.getById(args.getStrictLong(i + 1)));
-                }
-              } else {
-                throw new IllegalArgumentException(
-                    "Unexpected primitive type '%s' passed as first param to java_new_array"
-                        .formatted(clazz.getName()));
-              }
-            } else {
-              for (int i = 0; i < arraySize; ++i) {
-                Array.set(specificArray, i, job.objects.getById(args.getStrictLong(i + 1)));
-              }
-            }
-            return Optional.of(new JsonPrimitive(job.objects.retain(specificArray)));
-          } else {
-            throw new IllegalArgumentException(
-                "Expected first arg to java_new_array to be a Java class (Class<?>) but got %s"
-                    .formatted(argId0 == null ? "null" : argId0.getClass().getName()));
-          }
-        }
+        return Optional.of(javaNewArray(job.objects, args));
 
       case "java_to_string":
         {
@@ -3835,6 +3771,9 @@ public class Minescript {
       case "java_unbox":
         return Optional.of(javaUnbox(job.objects, args));
 
+      case "java_type_info":
+        return Optional.of(javaTypeInfo(job.objects, args));
+
       case "java_assign":
         {
           args.expectArgs("dest", "source");
@@ -3845,21 +3784,7 @@ public class Minescript {
         }
 
       case "java_field_names":
-        {
-          args.expectSize(1);
-          var object = job.objects.getById(args.getStrictLong(0));
-          if (object instanceof Class<?> klass) {
-            var array = new JsonArray();
-            mappingsLoader.get().getPrettyFieldNames(klass).stream().forEach(array::add);
-            return Optional.of(array);
-          } else {
-            throw new IllegalArgumentException(
-                String.format(
-                    "Expected arg to java_field_names to be a handle to a Java"
-                        + " Class but got `%s` instead: %s",
-                    object.getClass().getName(), object));
-          }
-        }
+        return Optional.of(javaFieldNames(job.objects, mappingsLoader.get(), args));
 
       case "java_method_names":
         {
@@ -3901,6 +3826,36 @@ public class Minescript {
 
       case "pyj_call_method":
         return Optional.of(pyjCallMethod(job.objects, args));
+
+      case "pyj_script_get":
+        return Optional.of(pyjScriptGet(job.objects, args));
+
+      case "pyj_script_set":
+        return Optional.of(pyjScriptSet(job.objects, args));
+
+      case "pyj_script_exit":
+        return Optional.of(pyjScriptExit(job.objects, args));
+
+      case "pyj_getattr":
+        return Optional.of(pyjGetAttr(job.objects, args));
+
+      case "pyj_call":
+        return Optional.of(pyjCall(job.objects, args));
+
+      case "pyj_len":
+        return Optional.of(pyjLen(job.objects, args));
+
+      case "pyj_getitem":
+        return Optional.of(pyjGetItem(job.objects, args));
+
+      case "pyj_contains":
+        return Optional.of(pyjContains(job.objects, args));
+
+      case "pyj_tuple":
+        return Optional.of(pyjTuple(job.objects, args));
+
+      case "pyj_list":
+        return Optional.of(pyjList(job.objects, args));
 
       case "flush":
         args.expectSize(0);
@@ -3963,6 +3918,160 @@ public class Minescript {
 
   private record ClassMember(Class<?> type, String name) {}
 
+  static JsonElement javaMember(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    if (args.size() < 2 || args.size() > 3) {
+      throw new IllegalArgumentException(
+          "java_member expects 2 or 3 args (target, name[, of_instance]) but got " + args.size());
+    }
+    boolean ofInstance = args.size() == 3 && args.getBoolean(2);
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    final Class<?> type;
+    if (ofInstance) {
+      if (targetObj == null) {
+        throw new IllegalArgumentException(
+            "java_member with of_instance=true requires a non-null target");
+      }
+      type = targetObj.getClass();
+    } else if (targetObj instanceof Class<?> clazz) {
+      type = clazz;
+    } else {
+      throw new IllegalArgumentException(
+          "Expected first arg to java_member to be a handle to a Java Class but got `%s`"
+              .formatted(targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    String memberName = args.getString(1);
+    return new JsonPrimitive(objects.retain(new ClassMember(type, memberName)));
+  }
+
+  static JsonElement javaFieldNames(
+      ResourceTracker<Object> objects, NameMappings mappings, ScriptFunctionCall.ArgList args) {
+    if (args.size() < 1 || args.size() > 2) {
+      throw new IllegalArgumentException(
+          "java_field_names expects 1 or 2 args (target[, of_instance]) but got " + args.size());
+    }
+    boolean ofInstance = args.size() == 2 && args.getBoolean(1);
+    Object object = objects.getById(args.getStrictLong(0));
+    final Class<?> klass;
+    if (ofInstance) {
+      if (object == null) {
+        throw new IllegalArgumentException(
+            "java_field_names with of_instance=true requires a non-null target");
+      }
+      klass = object.getClass();
+    } else if (object instanceof Class<?> c) {
+      klass = c;
+    } else {
+      throw new IllegalArgumentException(
+          String.format(
+              "Expected arg to java_field_names to be a handle to a Java Class but got `%s`"
+                  + " instead: %s",
+              object == null ? "null" : object.getClass().getName(), object));
+    }
+    var array = new JsonArray();
+    mappings.getPrettyFieldNames(klass).stream().forEach(array::add);
+    return array;
+  }
+
+  static JsonElement javaNewArray(
+      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    if (args.size() == 0) {
+      throw new IllegalArgumentException("java_new_array has 1 required arg but got no args");
+    }
+    long classHandle = args.getStrictLong(0);
+    Object argId0 = classHandle == 0L ? Object.class : objects.getById(classHandle);
+    if (argId0 instanceof Class<?> clazz) {
+      int arraySize = args.size() - 1;
+      Object specificArray = Array.newInstance(clazz, arraySize);
+      if (clazz.isPrimitive()) {
+        if (clazz == byte.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setByte(specificArray, i, (Byte) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == int.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setInt(specificArray, i, (Integer) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == long.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setLong(specificArray, i, (Long) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == float.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setFloat(specificArray, i, (Float) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == double.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setDouble(
+                specificArray, i, (Double) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == char.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setChar(
+                specificArray, i, (Character) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else if (clazz == short.class) {
+          for (int i = 0; i < arraySize; ++i) {
+            Array.setShort(specificArray, i, (Short) objects.getById(args.getStrictLong(i + 1)));
+          }
+        } else {
+          throw new IllegalArgumentException(
+              "Unexpected primitive type '%s' passed as first param to java_new_array"
+                  .formatted(clazz.getName()));
+        }
+      } else {
+        for (int i = 0; i < arraySize; ++i) {
+          Array.set(specificArray, i, objects.getById(args.getStrictLong(i + 1)));
+        }
+      }
+      return new JsonPrimitive(objects.retain(specificArray));
+    } else {
+      throw new IllegalArgumentException(
+          "Expected first arg to java_new_array to be a Java class (Class<?>) but got %s"
+              .formatted(argId0 == null ? "null" : argId0.getClass().getName()));
+    }
+  }
+
+  /**
+   * Returns type metadata for a Java object (or {@code Class<?>} when {@code as_class=true}) using
+   * pure {@code Class} / {@code isAssignableFrom} checks without executing user code or returning a
+   * {@code Class<?>} handle.
+   */
+  static JsonElement javaTypeInfo(
+      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    if (args.size() < 1 || args.size() > 2) {
+      throw new IllegalArgumentException(
+          "java_type_info expects 1 or 2 args (target[, as_class]) but got " + args.size());
+    }
+    Object obj = objects.getById(args.getStrictLong(0));
+    boolean asClass = args.size() == 2 && args.getBoolean(1);
+    if (obj == null) {
+      throw new IllegalArgumentException("java_type_info target is null");
+    }
+    final Class<?> cls;
+    if (asClass) {
+      if (!(obj instanceof Class<?> c)) {
+        throw new IllegalArgumentException(
+            "Expected first arg to java_type_info(as_class=true) to be a Java Class but got "
+                + obj.getClass().getName());
+      }
+      cls = c;
+    } else {
+      cls = obj.getClass();
+    }
+    var info = new JsonObject();
+    info.addProperty("class_name", cls.getName());
+    info.addProperty("is_array", cls.isArray());
+    info.addProperty("is_enum", cls.isEnum());
+    info.addProperty("is_iterable", Iterable.class.isAssignableFrom(cls));
+    info.addProperty("is_collection", Collection.class.isAssignableFrom(cls));
+    info.addProperty("is_pyj_object", Script.PyjObject.class.isAssignableFrom(cls));
+    info.addProperty("is_pyj_function", Script.Function.class.isAssignableFrom(cls));
+    info.addProperty("is_pyj_lengthable", Script.Lengthable.class.isAssignableFrom(cls));
+    info.addProperty("is_pyj_item_getter", Script.ItemGetter.class.isAssignableFrom(cls));
+    info.addProperty("is_pyj_item_container", Script.ItemContainer.class.isAssignableFrom(cls));
+    return info;
+  }
+
   /**
    * Unboxes a Java object handle if it holds {@code null}, {@link Boolean}, {@link Integer},
    * {@link Float}, {@link Double}, or {@link String}, without invoking {@code toString()} or
@@ -4008,9 +4117,39 @@ public class Minescript {
     return result;
   }
 
+  private static Script requirePyjScript(
+      ResourceTracker<Object> objects, long handle, String funcName) {
+    Object obj = objects.getById(handle);
+    if (!(obj instanceof Script script)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to "
+              + funcName
+              + " to be a Script handle but got "
+              + (obj == null ? "null" : obj.getClass().getName()));
+    }
+    return script;
+  }
+
+  private static Script.Environment resolvePyjScriptEnv(
+      ResourceTracker<Object> objects, long handle, String funcName) {
+    Object obj = objects.getById(handle);
+    if (obj == null) {
+      return null;
+    }
+    if (obj instanceof Script script) {
+      return script.mainModule().globals();
+    }
+    throw new IllegalArgumentException(
+        "Expected second arg to "
+            + funcName
+            + " to be a Script handle or null but got "
+            + obj.getClass().getName());
+  }
+
   /**
    * Invokes a dynamic method on a {@link Script.PyjObject} handle without exposing {@link
-   * Script.PyjObject#UNDEFINED_RESULT} or requiring {@code Object.equals} reflection in Python.
+   * Script.PyjObject#UNDEFINED_RESULT}, {@link Script.Environment}, or {@code Object.equals}
+   * reflection in Python.
    *
    * <p>Returns {@link JsonNull#INSTANCE} if the method is undefined on the target Pyjinn object, or
    * a 1-element JSON array containing the retained Java handle (or {@code 0} for {@code null}) of
@@ -4020,8 +4159,7 @@ public class Minescript {
       throws Exception {
     if (args.size() < 3) {
       throw new IllegalArgumentException(
-          "pyj_call_method expects at least 3 args (target, script_env, method_name, *args) but"
-              + " got "
+          "pyj_call_method expects at least 3 args (target, script, method_name, *args) but got "
               + args.size());
     }
     Object targetObj = objects.getById(args.getStrictLong(0));
@@ -4030,25 +4168,167 @@ public class Minescript {
           "Expected first arg to pyj_call_method to be a Script.PyjObject handle but got "
               + (targetObj == null ? "null" : targetObj.getClass().getName()));
     }
-    Object envObj = objects.getById(args.getStrictLong(1));
-    if (envObj != null && !(envObj instanceof Script.Environment)) {
-      throw new IllegalArgumentException(
-          "Expected second arg to pyj_call_method to be a Script.Environment handle or null but"
-              + " got "
-              + envObj.getClass().getName());
-    }
+    Script.Environment env = resolvePyjScriptEnv(objects, args.getStrictLong(1), "pyj_call_method");
     String methodName = args.getString(2);
     Object[] params = new Object[args.size() - 3];
     for (int i = 0; i < params.length; ++i) {
       params[i] = objects.getById(args.getStrictLong(i + 3));
     }
-    Object result = pyjObject.callMethod((Script.Environment) envObj, methodName, params);
+    Object result = pyjObject.callMethod(env, methodName, params);
     if (result == Script.PyjObject.UNDEFINED_RESULT) {
       return JsonNull.INSTANCE;
     }
     var out = new JsonArray();
     out.add(result == null ? 0L : objects.retain(result));
     return out;
+  }
+
+  static JsonElement pyjScriptGet(
+      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(2);
+    Script script = requirePyjScript(objects, args.getStrictLong(0), "pyj_script_get");
+    Object result = script.get(args.getString(1));
+    return new JsonPrimitive(result == null ? 0L : objects.retain(result));
+  }
+
+  static JsonElement pyjScriptSet(
+      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(3);
+    Script script = requirePyjScript(objects, args.getStrictLong(0), "pyj_script_set");
+    script.set(args.getString(1), objects.getById(args.getStrictLong(2)));
+    return JsonNull.INSTANCE;
+  }
+
+  static JsonElement pyjScriptExit(
+      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    if (args.size() < 1 || args.size() > 2) {
+      throw new IllegalArgumentException(
+          "pyj_script_exit expects 1 or 2 args (script[, exit_code]) but got " + args.size());
+    }
+    Script script = requirePyjScript(objects, args.getStrictLong(0), "pyj_script_exit");
+    if (args.size() == 2 && args.get(1) != null) {
+      script.exit(args.getStrictInt(1));
+    } else {
+      script.exit();
+    }
+    return JsonNull.INSTANCE;
+  }
+
+  static JsonElement pyjGetAttr(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(2);
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.PyjObject pyjObject)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to pyj_getattr to be a Script.PyjObject handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    String name = args.getString(1);
+    if (!pyjObject.__dict__.__contains__(name)) {
+      return JsonNull.INSTANCE;
+    }
+    Object value = pyjObject.__dict__.get(name);
+    var out = new JsonArray();
+    out.add(value == null ? 0L : objects.retain(value));
+    return out;
+  }
+
+  static JsonElement pyjCall(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args)
+      throws Exception {
+    if (args.size() < 3 || args.size() > 4) {
+      throw new IllegalArgumentException(
+          "pyj_call expects 3 or 4 args (callable, script, args[, kwargs]) but got " + args.size());
+    }
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.Function function)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to pyj_call to be a Script.Function handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    Script.Environment env = resolvePyjScriptEnv(objects, args.getStrictLong(1), "pyj_call");
+    Object rawArgList = args.get(2);
+    if (!(rawArgList instanceof List<?> argHandles)) {
+      throw new IllegalArgumentException(
+          "Expected third arg to pyj_call to be a list of handles but got " + rawArgList);
+    }
+    Map<String, Object> kwargHandles =
+        (args.size() == 4 && args.get(3) != null) ? args.getStringKeyMap(3) : null;
+    boolean hasKwargs = kwargHandles != null && !kwargHandles.isEmpty();
+    Object[] params = new Object[argHandles.size() + (hasKwargs ? 1 : 0)];
+    for (int i = 0; i < argHandles.size(); ++i) {
+      OptionalLong handle = ScriptFunctionCall.ArgList.getStrictLongValue(argHandles.get(i));
+      if (handle.isEmpty()) {
+        throw new IllegalArgumentException(
+            "Expected handle in pyj_call args at index " + i + " but got " + argHandles.get(i));
+      }
+      params[i] = objects.getById(handle.getAsLong());
+    }
+    if (hasKwargs) {
+      var kwArgs = new Script.KeywordArgs();
+      for (var entry : kwargHandles.entrySet()) {
+        OptionalLong handle = ScriptFunctionCall.ArgList.getStrictLongValue(entry.getValue());
+        if (handle.isEmpty()) {
+          throw new IllegalArgumentException(
+              "Expected handle in pyj_call kwargs for key '"
+                  + entry.getKey()
+                  + "' but got "
+                  + entry.getValue());
+        }
+        kwArgs.put(entry.getKey(), objects.getById(handle.getAsLong()));
+      }
+      params[argHandles.size()] = kwArgs;
+    }
+    Object result = function.call(env, params);
+    return new JsonPrimitive(result == null ? 0L : objects.retain(result));
+  }
+
+  static JsonElement pyjLen(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(1);
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.Lengthable lengthable)) {
+      throw new IllegalArgumentException(
+          "Expected arg to pyj_len to be a Script.Lengthable handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    return new JsonPrimitive(lengthable.__len__());
+  }
+
+  static JsonElement pyjGetItem(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(2);
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.ItemGetter itemGetter)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to pyj_getitem to be a Script.ItemGetter handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    Object result = itemGetter.__getitem__(objects.getById(args.getStrictLong(1)));
+    return new JsonPrimitive(result == null ? 0L : objects.retain(result));
+  }
+
+  static JsonElement pyjContains(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    args.expectSize(2);
+    Object targetObj = objects.getById(args.getStrictLong(0));
+    if (!(targetObj instanceof Script.ItemContainer itemContainer)) {
+      throw new IllegalArgumentException(
+          "Expected first arg to pyj_contains to be a Script.ItemContainer handle but got "
+              + (targetObj == null ? "null" : targetObj.getClass().getName()));
+    }
+    return new JsonPrimitive(itemContainer.__contains__(objects.getById(args.getStrictLong(1))));
+  }
+
+  static JsonElement pyjTuple(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    Object[] elements = new Object[args.size()];
+    for (int i = 0; i < args.size(); ++i) {
+      elements[i] = objects.getById(args.getStrictLong(i));
+    }
+    return new JsonPrimitive(objects.retain(new Script.PyjTuple(elements)));
+  }
+
+  static JsonElement pyjList(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+    List<Object> elements = new ArrayList<>(args.size());
+    for (int i = 0; i < args.size(); ++i) {
+      elements.add(objects.getById(args.getStrictLong(i)));
+    }
+    return new JsonPrimitive(objects.retain(new Script.PyjList(elements)));
   }
 
   public static void handleAutorun(String worldName) {
