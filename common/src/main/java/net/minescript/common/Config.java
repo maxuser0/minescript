@@ -37,6 +37,7 @@ public class Config {
   private static final Pattern CONFIG_LINE_RE = Pattern.compile("([^=]+)=(.*)");
   private static final Pattern DOUBLE_QUOTED_STRING_RE = Pattern.compile("\"(.*)\"");
   private static final Pattern CONFIG_AUTORUN_RE = Pattern.compile("autorun\\[(.*)\\]");
+  private static final Pattern CONFIG_COMMAND_RE = Pattern.compile("command\\[(.*)\\]");
   private static final Pattern CONFIG_JAVA_ACCESS_RE = Pattern.compile("java_access\\[(.*)\\]");
   private static final Pattern CONFIG_JAVA_ACCESS_POLICY_RE =
       Pattern.compile("java_access_policy\\[(.*)\\]");
@@ -46,6 +47,7 @@ public class Config {
       ImmutableList.of(
           "python",
           "command",
+          "command[",
           "escape_command_double_quotes",
           "command_path",
           "pyjinn_import_path",
@@ -75,7 +77,7 @@ public class Config {
   private final ImmutableSet<String> ignoreDirsForCompletions;
   private ScriptConfig scriptConfig;
   private JavaAccessConfig javaAccessConfig;
-  private final List<String> commands = new ArrayList<>();
+  private final Map<String, String> commandsByExtension = new LinkedHashMap<>();
   private final Map<String, String> javaAccessPolicies = new LinkedHashMap<>();
   private final List<String> loadErrors = new ArrayList<>();
 
@@ -142,7 +144,7 @@ public class Config {
 
     hasLoadedConfig = true;
     lastConfigModifiedTime = modifiedTime;
-    commands.clear();
+    commandsByExtension.clear();
     javaAccessPolicies.clear();
     loadErrors.clear();
     autorunCommands.clear();
@@ -391,7 +393,6 @@ public class Config {
    */
   public void forEachValue(BiConsumer<String, String> consumer) {
     consumer.accept("python", getValue("python"));
-    consumer.accept("command", getValue("command"));
     consumer.accept("escape_command_double_quotes", getValue("escape_command_double_quotes"));
     consumer.accept("command_path", getValue("command_path"));
     consumer.accept("pyjinn_import_path", getValue("pyjinn_import_path"));
@@ -406,6 +407,10 @@ public class Config {
     consumer.accept("secondary_enter_key_code", getValue("secondary_enter_key_code"));
     consumer.accept(
         "report_job_success_threshold_millis", getValue("report_job_success_threshold_millis"));
+
+    for (var entry : commandsByExtension.entrySet()) {
+      consumer.accept(String.format("command[%s]", entry.getKey()), entry.getValue());
+    }
 
     for (var entry : autorunCommands.entrySet()) {
       var worldName = entry.getKey();
@@ -438,7 +443,7 @@ public class Config {
         return pythonLocation;
 
       case "command":
-        return String.join("\n", commands);
+        return String.join("\n", commandsByExtension.values());
 
       case "escape_command_double_quotes":
         return String.valueOf(scriptConfig.escapeCommandDoubleQuotes());
@@ -492,6 +497,12 @@ public class Config {
               return String.join(
                   "\n", commands.stream().map(Message::value).collect(Collectors.toList()));
             }
+          }
+          var commandMatch = CONFIG_COMMAND_RE.matcher(name);
+          if (commandMatch.matches()) {
+            String extension = commandMatch.group(1).trim();
+            String rawCommand = commandsByExtension.get(extension);
+            return rawCommand == null ? "<null>" : rawCommand;
           }
           var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
           if (javaAccessPolicyMatch.matches()) {
@@ -574,10 +585,13 @@ public class Config {
         break;
 
       case "command":
-        commands.add(value);
         try {
           var commandConfig = GSON.fromJson(value, ScriptConfig.CommandConfig.class);
+          if (commandConfig == null) {
+            throw new IllegalArgumentException("command must be a JSON object");
+          }
           scriptConfig.configureSubprocessFileType(commandConfig);
+          commandsByExtension.put(commandConfig.extension(), value);
           reportInfo(out, "Configured script execution for \"{}\"", commandConfig);
         } catch (Exception e) {
           reportError(out, "Failed to configure script execution: {}", e.toString());
@@ -718,6 +732,42 @@ public class Config {
               commandList.add(command);
             }
             reportInfo(out, "Added autorun command `{}` for `{}`", command, worldName);
+            break;
+          }
+          var commandMatch = CONFIG_COMMAND_RE.matcher(name);
+          if (commandMatch.matches()) {
+            String extension = commandMatch.group(1).trim();
+            try {
+              if (extension.isEmpty()) {
+                throw new IllegalArgumentException(
+                    "command[...] requires a non-empty file extension");
+              }
+              if (extension.indexOf('"') >= 0 || extension.indexOf('\'') >= 0) {
+                throw new IllegalArgumentException(
+                    "command[...] extension must not contain quotes: \"" + extension + "\"");
+              }
+              var parsed = GSON.fromJson(value, ScriptConfig.CommandConfig.class);
+              if (parsed == null) {
+                throw new IllegalArgumentException(
+                    "command[" + extension + "] must be a JSON object");
+              }
+              if (parsed.extension() != null && !parsed.extension().equals(extension)) {
+                throw new IllegalArgumentException(
+                    "Conflicting extension in command["
+                        + extension
+                        + "]: JSON specifies \""
+                        + parsed.extension()
+                        + "\"");
+              }
+              var commandConfig =
+                  new ScriptConfig.CommandConfig(
+                      extension, parsed.command(), parsed.environment());
+              scriptConfig.configureSubprocessFileType(commandConfig);
+              commandsByExtension.put(extension, value);
+              reportInfo(out, "Configured command[{}]: {}", extension, commandConfig);
+            } catch (Exception e) {
+              reportError(out, "Failed to configure command[{}]: {}", extension, e.toString());
+            }
             break;
           }
           var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
