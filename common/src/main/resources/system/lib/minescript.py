@@ -2572,6 +2572,29 @@ def java_call_method(target: JavaHandle, method: JavaHandle, *args: List[JavaHan
 
 java_call_method = ScriptFunction("java_call_method", java_call_method)
 
+def pyj_call_method(
+    target: JavaHandle, script_env: JavaHandle, method_name: str, *args: JavaHandle):
+  """Invokes a dynamic method on a Pyjinn `Script.PyjObject` handle.
+
+  Args:
+    target: Java object handle referencing a `Script.PyjObject`
+    script_env: Java object handle referencing the `Script.Environment` (or `0` for `null`)
+    method_name: name of the Pyjinn method to invoke
+    args: handles to Java objects to pass as method params
+
+  Returns:
+    A 1-element list `[result_handle]` if the method was defined on `target` (where
+    `result_handle` is `0` for Java `null`), or `None` if no matching dynamic Pyjinn method was
+    found on `target`.
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, script_env, method_name, *args)
+
+pyj_call_method = ScriptFunction("pyj_call_method", pyj_call_method)
+
 def java_call_script_function(
     func_name: Union[str, JavaHandle], *args: List[JavaHandle]) -> JavaHandle:
   """Calls the requested script function with Java params.
@@ -2648,6 +2671,25 @@ def java_to_string(target: JavaHandle) -> str:
   return (target,)
 
 java_to_string = ScriptFunction("java_to_string", java_to_string)
+
+def java_unbox(target: JavaHandle, release: bool = False):
+  """Unboxes a Java handle if it references null, Boolean, Integer, Float, Double, or String.
+
+  Returns a 2-element list `[type_tag, value]` where `type_tag` is one of `"null"`, `"bool"`,
+  `"int"`, `"float"`, `"double"`, or `"str"`, or `None` if `target` references any other Java
+  object. Never invokes `toString()` or other methods on non-primitive objects.
+
+  Args:
+    target: Java object handle to inspect
+    release: if `True` and `target` is unboxed (and non-zero), release `target` atomically
+
+  Compatibility: Python only.
+
+  Since: v5.1
+  """
+  return (target, release)
+
+java_unbox = ScriptFunction("java_unbox", java_unbox)
 
 def java_assign(dest: JavaHandle, source: JavaHandle):
   """Reassigns `dest` to reference the object referenced by `source`.
