@@ -320,6 +320,8 @@ class JavaObject:
         field = java_access_field(self.id, binding.member_id)
         return from_java_handle(field, script_ref=self._script_ref)
       except Exception as e:
+        if getattr(e, "type", None) == "org.pyjinn.interpreter.JavaAccessDeniedException":
+          raise
         debug_log(f"java.py: caught exception accessing field `{name}`: {e}")
         return binding
 
@@ -585,6 +587,8 @@ class JavaClassType(JavaObject):
       field = java_access_field(self.id, binding.member_id)
       return from_java_handle(field)
     except Exception as e:
+      if getattr(e, "type", None) == "org.pyjinn.interpreter.JavaAccessDeniedException":
+        raise
       debug_log(f"java.py: caught exception accessing field `{name}`: {e}")
       return binding
 

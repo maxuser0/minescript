@@ -13,6 +13,7 @@ import java.io.StringWriter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -23,12 +24,14 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.pyjinn.interpreter.JavaAccessPolicy;
 
 public abstract class Job implements JobControl {
 
   // TODO(maxuser): Move SubprocessJob to its own file.
   public static class SubprocessJob extends Job {
     private final ScriptFunctionRunner scriptFunctionRunner;
+    private final JavaAccessPolicy javaAccessPolicy;
     private Thread thread;
     public final ResourceTracker<Object> objects;
     public final ResourceTracker<BlockPack> blockpacks;
@@ -47,13 +50,19 @@ public abstract class Job implements JobControl {
         Config config,
         SystemMessageQueue systemMessageQueue,
         ScriptFunctionRunner scriptFunctionRunner,
+        JavaAccessPolicy javaAccessPolicy,
         Runnable doneCallback) {
       super(jobId, parentJobId, command, task, config, systemMessageQueue, null, doneCallback);
 
       this.scriptFunctionRunner = scriptFunctionRunner;
+      this.javaAccessPolicy = Objects.requireNonNull(javaAccessPolicy, "javaAccessPolicy");
       this.objects = new ResourceTracker<>(Object.class, jobId, config);
       this.blockpacks = new ResourceTracker<>(BlockPack.class, jobId, config);
       this.blockpackers = new ResourceTracker<>(BlockPacker.class, jobId, config);
+    }
+
+    public JavaAccessPolicy javaAccessPolicy() {
+      return javaAccessPolicy;
     }
 
     @Override
