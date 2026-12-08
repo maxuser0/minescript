@@ -40,9 +40,20 @@ from minescript import (
   java_release,
   java_string,
   java_to_string,
+  java_type_info,
   java_unbox,
   log,
+  pyj_call,
   pyj_call_method,
+  pyj_contains,
+  pyj_getattr,
+  pyj_getitem,
+  pyj_len,
+  pyj_list,
+  pyj_script_exit,
+  pyj_script_get,
+  pyj_script_set,
+  pyj_tuple,
   script_loop,
   ScriptFunction,
 )
@@ -54,7 +65,7 @@ from typing import Any, Callable, Dict, List, Set, Tuple
 for func in (
     java_array_index, java_array_length, java_assign, java_bool, java_class, java_double,
     java_field_names, java_float, java_int, java_member, java_release, java_string, java_new_array,
-    java_unbox):
+    java_type_info, java_unbox, pyj_getattr, pyj_list, pyj_tuple):
   func.set_required_executor(script_loop)
 
 _null_id = 0
@@ -106,19 +117,9 @@ class AutoReleasePool:
     elif t is str:
       return self(java_string(value))
     elif t is tuple:
-      array = create_java_object_array(value)
-      pyj_tuple = _get_pyj_tuple()(array)
-      # pyj_tuple's ref won't release this handle because ownership is transfered to this AutoReleasePool.
-      pyj_tuple.ref.increment() 
-      self(pyj_tuple.id)
-      return pyj_tuple.id
+      return self(pyj_tuple(*[self.to_java_handle(elem) for elem in value]))
     elif t is list:
-      array = create_java_object_array(value)
-      pyj_list = _get_pyj_list()(_get_java_list().of(array))
-      # pyj_list's ref won't release this handle because ownership is transfered to this AutoReleasePool.
-      pyj_list.ref.increment() 
-      self(pyj_list.id)
-      return pyj_list.id
+      return self(pyj_list(*[self.to_java_handle(elem) for elem in value]))
     elif isinstance(value, JavaObject):
       # Do not add this object's id to this AutoReleasePool because JavaObject managed its own
       # reference count.
@@ -146,77 +147,23 @@ def _find_java_class(name: str):
   with script_loop:
     return java_class(name)
 
-def _find_java_member(clss, name: str):
+def _find_java_member(target, name: str, of_instance: bool = False):
   with script_loop:
-    return java_member(clss, name)
-
-with script_loop:
-  Object_id = _find_java_class("java.lang.Object")
-  Object_getClass_id = _find_java_member(Object_id, "getClass")
-
-  Class_id = _find_java_class("java.lang.Class")
-  Class_getName_id = _find_java_member(Class_id, "getName")
-  Class_isEnum_id = _find_java_member(Class_id, "isEnum")
-  Class_isAssignableFrom_id =_find_java_member(Class_id, "isAssignableFrom")
-
-  Iterable_id = _find_java_class("java.lang.Iterable")
-
-  Collection_id = _find_java_class("java.util.Collection")
-  Collection_size_id = _find_java_member(Collection_id, "size")
-  Collection_contains_id = _find_java_member(Collection_id, "contains")
-
-  # Pyjinn built-in types:
-  PyjObject_id = _find_java_class("org.pyjinn.interpreter.Script$PyjObject")
-  PyjObject_dict_id = _find_java_member(PyjObject_id, "__dict__")
-  PyjDict_id = _find_java_class("org.pyjinn.interpreter.Script$PyjDict")
-  PyjDict_contains_id = _find_java_member(PyjDict_id, "__contains__")
-  PyjDict_get_id = _find_java_member(PyjDict_id, "get")
-  ScriptFunction_id = _find_java_class("org.pyjinn.interpreter.Script$Function")
-  ScriptFunction_call_id = _find_java_member(ScriptFunction_id, "call")
-  Lengthable_id = _find_java_class("org.pyjinn.interpreter.Script$Lengthable")
-  Lengthable_len_id = _find_java_member(Lengthable_id, "__len__")
-  ItemGetter_id = _find_java_class("org.pyjinn.interpreter.Script$ItemGetter")
-  ItemGetter_getitem_id = _find_java_member(ItemGetter_id, "__getitem__")
-  ItemContainer_id = _find_java_class("org.pyjinn.interpreter.Script$ItemContainer")
-  ItemContainer_contains_id = _find_java_member(ItemContainer_id, "__contains__")
-  KeywordArgs_id = _find_java_class("org.pyjinn.interpreter.Script$KeywordArgs")
-  KeywordArgs_ctor_id = java_ctor(KeywordArgs_id)
-  KeywordArgs_put_id = _find_java_member(KeywordArgs_id, "put")
+    return java_member(target, name, of_instance=of_instance)
 
 
-# Script-level per-class caches (keyed by class name rather than class handle ID,
+# Script-level per-class cache (keyed by class name rather than class handle ID,
 # since multiple handle IDs can refer to the same Java Class<?>).
 _class_field_names: Dict[str, Set[str]] = {}
-_class_is_pyjinn_object: Dict[str, bool] = {}
-_class_is_pyjinn_function: Dict[str, bool] = {}
 
 
-def _get_class_field_names(class_name: str, class_id: JavaHandle) -> Set[str]:
+def _get_class_field_names(
+    class_name: str, target_id: JavaHandle, of_instance: bool = False) -> Set[str]:
   field_names = _class_field_names.get(class_name)
   if field_names is None:
-    field_names = frozenset(java_field_names(class_id))
+    field_names = frozenset(java_field_names(target_id, of_instance=of_instance))
     _class_field_names[class_name] = field_names
   return field_names
-
-
-def _is_pyjinn_object(class_name: str, class_id: JavaHandle) -> bool:
-  result = _class_is_pyjinn_object.get(class_name)
-  if result is None:
-    with script_loop:
-      result = from_java_handle(
-          java_call_method(PyjObject_id, Class_isAssignableFrom_id, class_id))
-    _class_is_pyjinn_object[class_name] = result
-  return result
-
-
-def _is_pyjinn_function(class_name: str, class_id: JavaHandle) -> bool:
-  result = _class_is_pyjinn_function.get(class_name)
-  if result is None:
-    with script_loop:
-      result = from_java_handle(
-          java_call_method(ScriptFunction_id, Class_isAssignableFrom_id, class_id))
-    _class_is_pyjinn_function[class_name] = result
-  return result
 
 @dataclass
 class Float:
@@ -234,7 +181,7 @@ class Float:
     return f"{self.value}f"
 
 
-def from_java_handle(java_id: JavaHandle, java_object=None, script_env: "JavaHandle" = None):
+def from_java_handle(java_id: JavaHandle, java_object=None, script_ref: "JavaRef" = None):
   """Converts Java object to a Python object.
 
   Takes ownership of the `java_id` reference (unless `java_object` is provided).
@@ -242,7 +189,7 @@ def from_java_handle(java_id: JavaHandle, java_object=None, script_env: "JavaHan
   Args:
     java_id: handle to a Java object
     java_object: returned if given and value isn't convertible to a Python primitive
-    script_env: JavaHandle referencing org.pyjinn.interpreter.Script$Environment, or None
+    script_ref: JavaRef referencing owning org.pyjinn.interpreter.Script, or None
   """
   if java_id == _null_id:
     return None
@@ -265,7 +212,7 @@ def from_java_handle(java_id: JavaHandle, java_object=None, script_env: "JavaHan
 
   if java_object is not None:
     return java_object
-  return JavaObject(java_id, script_env=script_env)
+  return JavaObject(java_id, script_ref=script_ref)
 
 class JavaRef:
   """Reference counter for Java objects referenced from Python."""
@@ -312,7 +259,7 @@ class _JavaIterator:
 class JavaObject:
   """Python representation of a Java object."""
 
-  def __init__(self, target_id: JavaHandle, ref: JavaRef = None, script_env: JavaHandle = None):
+  def __init__(self, target_id: JavaHandle, ref: JavaRef = None, script_ref: JavaRef = None):
     """Constructs a Python handle to a Java object given a `JavaHandle`. """
     self.id = target_id
     if ref is None:
@@ -320,10 +267,10 @@ class JavaObject:
     else:
       ref.increment()
       self.ref = ref
-    self._class_id = None
-    self._class_name = None
-    self.is_array = None
-    self.script_env = script_env
+    self._type_info = None
+    self._script_ref = script_ref
+    if script_ref is not None:
+      script_ref.increment()
   
   def __repr__(self):
     return f'JavaObject("{self.get_class_name()}")'
@@ -332,18 +279,16 @@ class JavaObject:
     """Returns a `str` representation of `this.toString()` from Java."""
     return java_to_string(self.id)
 
-  def get_class_id(self):
-    if self._class_id is None:
-      with script_loop:
-        self._class_id = java_call_method(self.id, Object_getClass_id)
-    return self._class_id
-  
+  def _get_type_info(self) -> Dict[str, Any]:
+    if self._type_info is None:
+      self._type_info = java_type_info(self.id)
+    return self._type_info
+
+  def _script_id(self) -> JavaHandle:
+    return _null_id if self._script_ref is None else self._script_ref.id
+
   def get_class_name(self):
-    if self._class_name is None:
-      with script_loop:
-        self._class_name = from_java_handle(
-            java_call_method(self.get_class_id(), Class_getName_id))
-    return self._class_name
+    return self._get_type_info()["class_name"]
 
   def __str__(self):
     return java_to_string(self.id)
@@ -351,8 +296,8 @@ class JavaObject:
   def __del__(self):
     if self.ref is not None:
       self.ref.decrement()
-    if self._class_id is not None:
-      java_release(self._class_id)
+    if self._script_ref is not None:
+      self._script_ref.decrement()
 
   def __getattr__(self, name: str):
     """Accesses the field or method named `name`.
@@ -366,46 +311,44 @@ class JavaObject:
       return a `JavaBoundMember` equivalent to the Java expression
       `this::methodName`.
     """
-    class_id = self.get_class_id()
-    class_name = self.get_class_name()
-    if name in _get_class_field_names(class_name, class_id):
+    type_info = self._get_type_info()
+    class_name = type_info["class_name"]
+    if name in _get_class_field_names(class_name, self.id, of_instance=True):
       binding = JavaBoundMember(
-          class_id, self.id, name, ref=self.ref, script_env=self.script_env)
+          None, self.id, name, ref=self.ref, script_ref=self._script_ref, of_instance=True)
       try:
         field = java_access_field(self.id, binding.member_id)
-        return from_java_handle(field)
+        return from_java_handle(field, script_ref=self._script_ref)
       except Exception as e:
         debug_log(f"java.py: caught exception accessing field `{name}`: {e}")
         return binding
 
-    if _is_pyjinn_object(class_name, class_id):
+    if type_info["is_pyj_object"]:
       # First check if Pyjinn object has a field with the given name.
-      with AutoReleasePool() as auto:
-        pyj_dict = auto(java_access_field(self.id, PyjObject_dict_id))
-        jname = auto(java_string(name))
-        if from_java_handle(java_call_method(pyj_dict, PyjDict_contains_id, jname)):
-          return from_java_handle(java_call_method(pyj_dict, PyjDict_get_id, jname))
+      attr = pyj_getattr(self.id, name)
+      if attr is not None:
+        return from_java_handle(attr[0], script_ref=self._script_ref)
 
       def call_pyjinn_method(*args):
         with AutoReleasePool() as auto:
           result = pyj_call_method(
               self.id,
-              _null_id if self.script_env is None else self.script_env,
+              self._script_id(),
               name,
               *[auto.to_java_handle(a) for a in args])
           if result is not None:
-            return from_java_handle(result[0], script_env=self.script_env)
+            return from_java_handle(result[0], script_ref=self._script_ref)
           else:
             # No dynamic PyjObject method found, so fall back to compiled Java method call.
             binding = JavaBoundMember(
-                class_id, self.id, name, ref=self.ref, script_env=self.script_env)
+                None, self.id, name, ref=self.ref, script_ref=self._script_ref, of_instance=True)
             return binding(*args)
 
       # No field with the requested name, so fall back to a Pyjinn method.
       return call_pyjinn_method
     else:
       return JavaBoundMember(
-          class_id, self.id, name, ref=self.ref, script_env=self.script_env)
+          None, self.id, name, ref=self.ref, script_ref=self._script_ref, of_instance=True)
 
   def __call__(self, *args, **kwargs):
     """Calls this callable object, if applicable.
@@ -415,54 +358,46 @@ class JavaObject:
     
     Raises `TypeError` if this isn't a callable Pyjinn object.
     """
-    if _is_pyjinn_function(self.get_class_name(), self.get_class_id()):
+    if self._get_type_info()["is_pyj_function"]:
       with AutoReleasePool() as auto:
-        java_params = [auto.to_java_handle(p) for p in args]
+        arg_handles = [auto.to_java_handle(p) for p in args]
+        kwarg_handles = None
         if kwargs:
-          java_kwargs = auto(_create_java_keyword_args_handle(kwargs))
-          java_params.append(java_kwargs)
-        args_array = auto(java_new_array(Object_id, *java_params))
+          kwarg_handles = {}
+          for key, value in kwargs.items():
+            if type(key) is not str:
+              raise TypeError(
+                  f"Keyword arg keys must be string but got '{type(key)}': '{repr(key)[:64]}'")
+            kwarg_handles[key] = auto.to_java_handle(value)
         return from_java_handle(
-            java_call_method(self.id, ScriptFunction_call_id, self.script_env, args_array),
-            script_env=self.script_env)
+            pyj_call(self.id, self._script_id(), arg_handles, kwarg_handles),
+            script_ref=self._script_ref)
 
     raise TypeError(f"Expected Pyjinn callable object but got Java object of type '{self.get_class_name()}'")
 
   def _is_array(self):
-    if self.is_array is None:
-      self.is_array = self.get_class_name().startswith("[")
-    return self.is_array
+    return self._get_type_info()["is_array"]
 
   def __len__(self) -> int:
     """If this JavaObject represents a Java array or container, returns its length.
     
     Raises `TypeError` if this isn't a Java array or container.
     """
-    if self._is_array():
+    type_info = self._get_type_info()
+    if type_info["is_array"]:
       return java_array_length(self.id)
-
-    with AutoReleasePool() as auto:
-      is_lengthable = from_java_handle(
-          java_call_method(Lengthable_id, Class_isAssignableFrom_id, self.get_class_id()))
-      if is_lengthable:
-        return from_java_handle(java_call_method(self.id, Lengthable_len_id))
-
-    with AutoReleasePool() as auto:
-      is_collection = from_java_handle(
-          java_call_method(Collection_id, Class_isAssignableFrom_id, self.get_class_id()))
-      if is_collection:
-        return from_java_handle(java_call_method(self.id, Collection_size_id))
+    if type_info["is_pyj_lengthable"]:
+      return pyj_len(self.id)
+    if type_info["is_collection"]:
+      return self.size()
 
     raise TypeError(f"object {repr(self)} has no len()")
 
   def __iter__(self):
-    if self._is_array():
+    type_info = self._get_type_info()
+    if type_info["is_array"]:
       return _JavaArrayIter(self)
-
-    with AutoReleasePool() as auto:
-      is_iterable = from_java_handle(
-          java_call_method(Iterable_id, Class_isAssignableFrom_id, self.get_class_id()))
-    if is_iterable:
+    if type_info["is_iterable"]:
       return _JavaIterator(self)
 
     raise TypeError(f"Java object {repr(self)} it not iterable")
@@ -472,24 +407,18 @@ class JavaObject:
     
     Raises `TypeError` if this isn't a Java array or container.
     """
-    if self._is_array():
+    type_info = self._get_type_info()
+    if type_info["is_array"]:
       length = java_array_length(self.id)
       for i in range(length):
         if from_java_handle(java_array_index(self.id, i)) == element:
           return True
       return False
-
-    with AutoReleasePool() as auto:
-      is_container = from_java_handle(
-          java_call_method(ItemContainer_id, Class_isAssignableFrom_id, self.get_class_id()))
-      if is_container:
-        return from_java_handle(java_call_method(self.id, ItemContainer_contains_id, auto.to_java_handle(element)))
-    
-    with AutoReleasePool() as auto:
-      is_collection = from_java_handle(
-          java_call_method(Collection_id, Class_isAssignableFrom_id, self.get_class_id()))
-      if is_collection:
-        return from_java_handle(java_call_method(self.id, Collection_contains_id, auto.to_java_handle(element)))
+    if type_info["is_pyj_item_container"]:
+      with AutoReleasePool() as auto:
+        return pyj_contains(self.id, auto.to_java_handle(element))
+    if type_info["is_collection"]:
+      return self.contains(element)
 
     raise TypeError(f"object {repr(self)} has no len()")
 
@@ -516,64 +445,68 @@ class JavaObject:
     Raises:
       `TypeError` if this isn't a subscriptable Java object.
     """
-    if self._is_array():
-      return from_java_handle(java_array_index(self.id, key))
-
-    with AutoReleasePool() as auto:
-      is_item_getter = from_java_handle(
-          java_call_method(ItemGetter_id, Class_isAssignableFrom_id, self.get_class_id()))
-      if is_item_getter:
-        return from_java_handle(java_call_method(self.id, ItemGetter_getitem_id, auto.to_java_handle(key)))
+    type_info = self._get_type_info()
+    if type_info["is_array"]:
+      return from_java_handle(java_array_index(self.id, key), script_ref=self._script_ref)
+    if type_info["is_pyj_item_getter"]:
+      with AutoReleasePool() as auto:
+        return from_java_handle(
+            pyj_getitem(self.id, auto.to_java_handle(key)), script_ref=self._script_ref)
 
     raise TypeError(f"object {self.id} is not subscriptable")
 
 
 def create_java_object_array(sequence) -> JavaObject:
   with AutoReleasePool() as auto:
-    return JavaObject(java_new_array(Object_id, *[auto.to_java_handle(arg) for arg in sequence]))
-
-
-def _create_java_keyword_args_handle(kwargs):
-  if type(kwargs) is not dict:
-    raise TypeError(f"Keyword args must be dict but got '{type(kwargs)}': '{repr(kwargs)[:64]}'")
-
-  with AutoReleasePool() as auto:
-    # No auto-release for `java_kwargs` because its ownership is managed by the caller.
-    java_kwargs = java_new_instance(KeywordArgs_ctor_id)
-    for key, value in kwargs.items():
-      if type(key) is not str:
-        auto(java_kwargs)  # Release this upon error.
-        raise TypeError(f"Keyword arg keys must be string but got '{type(key)}': '{repr(key)[:64]}'")
-      auto(java_call_method(java_kwargs, KeywordArgs_put_id, auto(java_string(key)), auto.to_java_handle(value)))
-    return java_kwargs
+    return JavaObject(java_new_array(_null_id, *[auto.to_java_handle(arg) for arg in sequence]))
 
 
 class JavaBoundMember:
   """Representation of a Java method reference in Python."""
-  def __init__(self, target_class_id: JavaHandle, target, name: str, ref: JavaRef = None, script_env: JavaHandle = None):
+  def __init__(
+      self,
+      target_class_id: JavaHandle,
+      target,
+      name: str,
+      ref: JavaRef = None,
+      script_ref: JavaRef = None,
+      of_instance: bool = False):
     """Member that's bound to a target object, representing a field or method.
 
     Args:
-      target_class_id: Java object ID of enclosing class for this member
+      target_class_id: Java object ID of enclosing class for this member (ignored when
+        `of_instance=True`)
       target: either Java object ID of the target through which this member is accessed
       name: name of this member
       ref: JavaRef to manage reference lifetime (optional)
-      script_env: Pyjinn Script environment, if applicable (optional)
+      script_ref: JavaRef referencing owning Pyjinn Script, if applicable (optional)
+      of_instance: if `True`, resolve member on `target.getClass()` instead of `target_class_id`
     """
+    self.member_id = None
     self.ref = ref
     if ref is not None:
       ref.increment()
 
+    self._script_ref = script_ref
+    if script_ref is not None:
+      script_ref.increment()
+
     self.target_class_id = target_class_id
     self.target = target
     self.member_name = name
-    self.member_id = _find_java_member(target_class_id, name)
-    self.script_env = script_env
+    if of_instance:
+      self.member_id = _find_java_member(target, name, of_instance=True)
+    else:
+      self.member_id = _find_java_member(target_class_id, name)
   
   def __del__(self):
     if self.ref is not None:
       debug_log(f"Deleting bound member {self.member_name}")
       self.ref.decrement()
+    if self._script_ref is not None:
+      self._script_ref.decrement()
+    if self.member_id is not None:
+      java_release(self.member_id)
 
   def __repr__(self):
     return f"(target_class_id={self.target_class_id}, target={self.target}, member_name={self.member_name}, member_id={self.member_id})"
@@ -587,7 +520,7 @@ class JavaBoundMember:
     with AutoReleasePool() as auto:
       result = java_call_method(
           self.target, self.member_id, *[auto.to_java_handle(a) for a in args])
-      return from_java_handle(result, script_env=self.script_env)
+      return from_java_handle(result, script_ref=self._script_ref)
 
 
 class JavaInt(JavaObject):
@@ -622,7 +555,7 @@ class JavaClassType(JavaObject):
   def is_enum(self):
     """Returns `True` if this class represents a Java enum type."""
     if self._is_enum is None:
-      self._is_enum = from_java_handle(java_call_method(self.id, Class_isEnum_id))
+      self._is_enum = java_type_info(self.id, as_class=True)["is_enum"]
     return self._is_enum
 
   def __getattr__(self, name):
@@ -674,30 +607,6 @@ def JavaClass(name: str) -> JavaClassType:
   # not defined and are therefore handled (incorrectly) by JavaClassType.__getattr__.
   class_id = _find_java_class(name)
   return JavaClassType(name, class_id)
-
-
-_PyjTuple = None
-def _get_pyj_tuple():
-  global _PyjTuple
-  if _PyjTuple is None:
-    _PyjTuple = JavaClass("org.pyjinn.interpreter.Script$PyjTuple")
-  return _PyjTuple
-
-
-_PyjList = None
-def _get_pyj_list():
-  global _PyjList
-  if _PyjList is None:
-    _PyjList = JavaClass("org.pyjinn.interpreter.Script$PyjList")
-  return _PyjList
-
-
-_JavaList = None
-def _get_java_list():
-  global _JavaList
-  if _JavaList is None:
-    _JavaList = JavaClass("java.util.List")
-  return _JavaList
 
 
 null = JavaObject(0)
@@ -760,9 +669,18 @@ class ScriptObject(JavaObject):
     """Initializes a Pyjinn Script object."""
     super().__init__(target_id)
 
-  def set_script_env(self, script_env: JavaObject):
-    script_env.ref.increment()  # ownership manually managed by this ScriptObject (self).
-    self.script_env = script_env.id
+  def get(self, name: str):
+    """Gets a global variable from this Pyjinn script."""
+    return from_java_handle(pyj_script_get(self.id, name), script_ref=self.ref)
+
+  def set(self, name: str, value):
+    """Sets a global variable in this Pyjinn script."""
+    with AutoReleasePool() as auto:
+      pyj_script_set(self.id, name, auto.to_java_handle(value))
+
+  def exit(self, exit_code: int = None):
+    """Exits this Pyjinn script."""
+    pyj_script_exit(self.id, exit_code)
 
   def __enter__(self):
     return self
@@ -770,11 +688,6 @@ class ScriptObject(JavaObject):
   def __exit__(self, exc_type, exc_val, exc_tb):
     self.exit()
     return False  # propagate exceptions
-
-  def __del__(self):
-    if self.script_env is not None:
-      java_release(self.script_env)
-    super().__del__()
 
 
 def eval_pyjinn_script(script_code: str) -> JavaObject:
@@ -790,9 +703,7 @@ def eval_pyjinn_script(script_code: str) -> JavaObject:
 
   Since: v5.0
   """
-  script = ScriptObject(_eval_pyjinn_script("__eval_pyjinn_script__", script_code))
-  script.set_script_env(script.mainModule().globals())
-  return script
+  return ScriptObject(_eval_pyjinn_script("__eval_pyjinn_script__", script_code))
 
 def import_pyjinn_script(pyj_filename: str):
   """Imports a Pyjinn script from a `.pyj` file.
@@ -818,9 +729,7 @@ def import_pyjinn_script(pyj_filename: str):
 
     with open(pyj_filename, 'r', encoding='utf-8') as pyj_file:
       script_code = pyj_file.read()
-      script = ScriptObject(_eval_pyjinn_script(pyj_filename, script_code))
-      script.set_script_env(script.mainModule().globals())
-      return script
+      return ScriptObject(_eval_pyjinn_script(pyj_filename, script_code))
 
   finally:
     cleanup()
