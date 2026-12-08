@@ -92,6 +92,11 @@ import net.minescript.common.events.*;
 import net.minescript.common.mappings.*;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.pyjinn.interpreter.JavaAccessDeniedException;
+import org.pyjinn.interpreter.JavaAccessDeniedHandler;
+import org.pyjinn.interpreter.JavaAccessPolicy;
+import org.pyjinn.interpreter.JavaAccessPolicy.AccessKind;
+import org.pyjinn.interpreter.JavaAccessPolicy.AccessRequest;
 import org.pyjinn.interpreter.Script;
 
 public class Minescript {
@@ -760,6 +765,7 @@ public class Minescript {
               config,
               systemMessageQueue,
               mappingsLoader.get(),
+              parentJob.javaAccessPolicy(),
               /* autoExit= */ false,
               () -> finishJob(jobId, /* nextCommand= */ List.of()));
       jobMap.put(scriptJob.jobId(), scriptJob);
@@ -803,6 +809,11 @@ public class Minescript {
 
     public void createSubprocessJob(ScriptConfig.BoundCommand command, List<Token> nextCommand) {
       int jobId = allocateJobId();
+      String fallbackName = command.command().length > 0 ? command.command()[0] : "<stdin>";
+      var accessPolicy =
+          config
+              .javaAccessConfig()
+              .createPolicyForScript(command.scriptPath(), fallbackName, systemMessageQueue);
       var job =
           new Job.SubprocessJob(
               jobId,
@@ -812,6 +823,7 @@ public class Minescript {
               config,
               systemMessageQueue,
               Minescript::processScriptFunction,
+              accessPolicy,
               () -> finishJob(jobId, nextCommand));
       var undo = new UndoableActionBlockPack(job.jobId(), command.command());
       jobUndoMap.put(job.jobId(), undo);
@@ -856,6 +868,7 @@ public class Minescript {
               config,
               systemMessageQueue,
               Minescript::processScriptFunction,
+              JavaAccessPolicy.allowAll(),
               () -> finishJob(jobId, Collections.emptyList()));
       jobMap.put(undoJob.jobId(), undoJob);
       undoJob.start();
@@ -2422,6 +2435,11 @@ public class Minescript {
             response.map(JsonElement::toString).orElse("<no response>"));
       }
     } catch (Exception e) {
+      var denied = ScriptExceptionHandler.findJavaAccessDenied(e);
+      if (denied != null) {
+        handleJavaAccessDenied(job, funcCallId, denied, systemMessageQueue);
+        return;
+      }
       if (funcCallId == 0) {
         // Functions with call ID 0 do not wait for return values and cannot catch
         // exceptions. So, log the exception to the chat and log file, attributed to
@@ -2435,6 +2453,31 @@ public class Minescript {
         job.raiseException(funcCallId, e);
       }
     }
+  }
+
+  static void handleJavaAccessDenied(
+      Job.SubprocessJob job,
+      long funcCallId,
+      JavaAccessDeniedException denied,
+      SystemMessageQueue messageQueue) {
+    var action = job.javaAccessPolicy().onAccessDenied(denied);
+    if (action == JavaAccessDeniedHandler.Action.THROW_OUT_OF_SCRIPT) {
+      ScriptExceptionHandler.reportException(messageQueue, job, denied);
+      job.requestKill();
+      return;
+    }
+    if (funcCallId == 0) {
+      ScriptExceptionHandler.reportException(messageQueue, job, denied);
+      return;
+    }
+    String hint =
+        "\n  To allow in config.txt: \"%s\""
+            .formatted(ScriptExceptionHandler.formatAllowRule(denied.request()));
+    String message =
+        denied.getMessage() == null ? hint.stripLeading() : denied.getMessage() + hint;
+    var withHint = new JavaAccessDeniedException(denied.request(), message);
+    withHint.setStackTrace(denied.getStackTrace());
+    job.raiseException(funcCallId, withHint);
   }
 
   static void registerEventListener(
@@ -3603,11 +3646,8 @@ public class Minescript {
         return Optional.of(new JsonPrimitive(job.objects.retain(args.getBoolean(0))));
 
       case "java_class":
-        {
-          args.expectSize(1);
-          var object = Class.forName(mappingsLoader.get().getRuntimeClassName(args.getString(0)));
-          return Optional.of(new JsonPrimitive(job.objects.retain(object)));
-        }
+        return Optional.of(
+            javaClass(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_ctor":
         {
@@ -3618,66 +3658,15 @@ public class Minescript {
         }
 
       case "java_new_instance":
-        {
-          var klass = (ClassConstructor) job.objects.getById(args.getStrictLong(0));
-          Object[] params = new Object[args.size() - 1];
-          for (int i = 0; i < params.length; ++i) {
-            params[i] = job.objects.getById(args.getStrictLong(i + 1));
-          }
-          Class<?>[] paramTypes = Script.TypeChecker.getTypes(params);
-          var ctor =
-              Script.TypeChecker.findBestMatchingConstructor(
-                  klass.type(), paramTypes, /* diagnostics= */ null);
-          if (ctor.isEmpty()) {
-            // Re-run type checker with same args but with error diagnostics for creating exception.
-            var diagnostics =
-                new Script.TypeChecker.Diagnostics(mappingsLoader.get()::getPrettyClassName);
-            Script.TypeChecker.findBestMatchingConstructor(klass.type(), paramTypes, diagnostics);
-            throw diagnostics.createTruncatedException();
-          }
-          var result = ctor.get().newInstance(/* env= */ null, params);
-          return Optional.of(new JsonPrimitive(job.objects.retain(result)));
-        }
+        return Optional.of(
+            javaNewInstance(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_member":
         return Optional.of(javaMember(job.objects, args));
 
       case "java_call_method":
-        {
-          var target = (Object) job.objects.getById(args.getStrictLong(0));
-          var member = (ClassMember) job.objects.getById(args.getStrictLong(1));
-          Object[] params = new Object[args.size() - 2];
-          for (int i = 0; i < params.length; ++i) {
-            params[i] = job.objects.getById(args.getStrictLong(i + 2));
-          }
-          Class<?>[] paramTypes = Script.TypeChecker.getTypes(params);
-
-          boolean isStaticMethod = target == null;
-          var classForLookup = target == null ? member.type() : target.getClass();
-          var method =
-              Script.TypeChecker.findBestMatchingMethod(
-                  classForLookup,
-                  isStaticMethod,
-                  mappingsLoader.get()::getRuntimeMethodNames,
-                  member.name(),
-                  paramTypes,
-                  /* diagnostics= */ null);
-          if (method.isEmpty()) {
-            // Re-run type checker with same args but with error diagnostics for creating exception.
-            var diagnostics =
-                new Script.TypeChecker.Diagnostics(mappingsLoader.get()::getPrettyClassName);
-            Script.TypeChecker.findBestMatchingMethod(
-                classForLookup,
-                isStaticMethod,
-                mappingsLoader.get()::getRuntimeMethodNames,
-                member.name(),
-                paramTypes,
-                diagnostics);
-            throw diagnostics.createTruncatedException();
-          }
-          var result = method.get().invoke(/* env= */ null, target, params);
-          return Optional.of(new JsonPrimitive(job.objects.retain(result)));
-        }
+        return Optional.of(
+            javaCallMethod(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_call_script_function":
         {
@@ -3713,18 +3702,8 @@ public class Minescript {
         }
 
       case "java_access_field":
-        {
-          args.expectSize(2);
-          var target = (Object) job.objects.getById(args.getStrictLong(0));
-          var member = (ClassMember) job.objects.getById(args.getStrictLong(1));
-          var field =
-              member
-                  .type()
-                  .getField(mappingsLoader.get().getRuntimeFieldName(member.type(), member.name()));
-          boolean isClass = target instanceof Class;
-          var result = field.get(isClass ? null : target);
-          return Optional.of(new JsonPrimitive(job.objects.retain(result)));
-        }
+        return Optional.of(
+            javaAccessField(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_array_length":
         {
@@ -3743,14 +3722,12 @@ public class Minescript {
         }
 
       case "java_new_array":
-        return Optional.of(javaNewArray(job.objects, args));
+        return Optional.of(
+            javaNewArray(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_to_string":
-        {
-          args.expectSize(1);
-          var object = job.objects.getById(args.getStrictLong(0));
-          return Optional.of(new JsonPrimitive(object == null ? "null" : object.toString()));
-        }
+        return Optional.of(
+            javaToString(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_unbox":
         return Optional.of(javaUnbox(job.objects, args));
@@ -3768,24 +3745,12 @@ public class Minescript {
         }
 
       case "java_field_names":
-        return Optional.of(javaFieldNames(job.objects, mappingsLoader.get(), args));
+        return Optional.of(
+            javaFieldNames(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_method_names":
-        {
-          args.expectSize(1);
-          var object = job.objects.getById(args.getStrictLong(0));
-          if (object instanceof Class<?> klass) {
-            var array = new JsonArray();
-            mappingsLoader.get().getPrettyMethodNames(klass).stream().forEach(array::add);
-            return Optional.of(array);
-          } else {
-            throw new IllegalArgumentException(
-                String.format(
-                    "Expected arg to java_method_names to be a handle to a Java"
-                        + " Class but got `%s` instead: %s",
-                    object.getClass().getName(), object));
-          }
-        }
+        return Optional.of(
+            javaMethodNames(job.objects, mappingsLoader.get(), job.javaAccessPolicy(), args));
 
       case "java_release":
         for (var arg : args.rawArgs()) {
@@ -3898,9 +3863,173 @@ public class Minescript {
     return Optional.of(runScriptFunction(job, funcCallId, functionCall).toJson());
   }
 
-  private record ClassConstructor(Class<?> type) {}
+  static record ClassConstructor(Class<?> type) {}
 
-  private record ClassMember(Class<?> type, String name) {}
+  static record ClassMember(Class<?> type, String name) {}
+
+  static void checkJavaAccess(JavaAccessPolicy policy, AccessRequest request) {
+    if (!policy.isAllowed(request)) {
+      throw new JavaAccessDeniedException(request);
+    }
+  }
+
+  static JsonElement javaClass(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args)
+      throws ClassNotFoundException {
+    args.expectSize(1);
+    String runtimeName = mappings.getRuntimeClassName(args.getString(0));
+    String prettyName = mappings.getPrettyClassName(runtimeName);
+    checkJavaAccess(policy, new AccessRequest(AccessKind.CLASS, prettyName, null, null));
+    var object = Class.forName(runtimeName);
+    return new JsonPrimitive(objects.retain(object));
+  }
+
+  static JsonElement javaNewInstance(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args)
+      throws Exception {
+    var klass = (ClassConstructor) objects.getById(args.getStrictLong(0));
+    Class<?> targetClass = klass.type();
+    Object[] params = new Object[args.size() - 1];
+    for (int i = 0; i < params.length; ++i) {
+      params[i] = objects.getById(args.getStrictLong(i + 1));
+    }
+    Class<?>[] paramTypes = Script.TypeChecker.getTypes(params);
+    var ctor =
+        Script.TypeChecker.findBestMatchingConstructor(
+            targetClass, mappings::getPrettyClassName, policy, paramTypes, /* diagnostics= */ null);
+    if (ctor.isEmpty()) {
+      // Re-run type checker with same args but with error diagnostics for creating exception.
+      var diagnostics = new Script.TypeChecker.Diagnostics(mappings::getPrettyClassName);
+      Script.TypeChecker.findBestMatchingConstructor(
+          targetClass, mappings::getPrettyClassName, policy, paramTypes, diagnostics);
+      if (diagnostics.accessDeniedRequest() != null) {
+        throw new JavaAccessDeniedException(diagnostics.accessDeniedRequest());
+      }
+      throw diagnostics.createTruncatedException();
+    }
+    var result = ctor.get().newInstance(/* env= */ null, params);
+    return new JsonPrimitive(objects.retain(result));
+  }
+
+  static JsonElement javaCallMethod(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args)
+      throws Exception {
+    var target = objects.getById(args.getStrictLong(0));
+    var member = (ClassMember) objects.getById(args.getStrictLong(1));
+    boolean isStaticMethod = target == null;
+    var classForLookup = isStaticMethod ? member.type() : target.getClass();
+    Object[] params = new Object[args.size() - 2];
+    for (int i = 0; i < params.length; ++i) {
+      params[i] = objects.getById(args.getStrictLong(i + 2));
+    }
+    Class<?>[] paramTypes = Script.TypeChecker.getTypes(params);
+    var method =
+        Script.TypeChecker.findBestMatchingMethod(
+            classForLookup,
+            isStaticMethod,
+            mappings::getRuntimeMethodNames,
+            mappings::getPrettyClassName,
+            policy,
+            member.name(),
+            paramTypes,
+            /* diagnostics= */ null);
+    if (method.isEmpty()) {
+      // Re-run type checker with same args but with error diagnostics for creating exception.
+      var diagnostics = new Script.TypeChecker.Diagnostics(mappings::getPrettyClassName);
+      Script.TypeChecker.findBestMatchingMethod(
+          classForLookup,
+          isStaticMethod,
+          mappings::getRuntimeMethodNames,
+          mappings::getPrettyClassName,
+          policy,
+          member.name(),
+          paramTypes,
+          diagnostics);
+      if (diagnostics.accessDeniedRequest() != null) {
+        throw new JavaAccessDeniedException(diagnostics.accessDeniedRequest());
+      }
+      throw diagnostics.createTruncatedException();
+    }
+    var result = method.get().invoke(/* env= */ null, target, params);
+    return new JsonPrimitive(objects.retain(result));
+  }
+
+  static JsonElement javaAccessField(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args)
+      throws Exception {
+    args.expectSize(2);
+    var target = objects.getById(args.getStrictLong(0));
+    var member = (ClassMember) objects.getById(args.getStrictLong(1));
+    boolean isClass = target instanceof Class;
+    Class<?> targetClass = (target == null || isClass) ? member.type() : target.getClass();
+    var field = targetClass.getField(mappings.getRuntimeFieldName(targetClass, member.name()));
+    Class<?> declaringClass = field.getDeclaringClass();
+    checkJavaAccess(
+        policy,
+        new AccessRequest(
+            AccessKind.FIELD,
+            mappings.getPrettyClassName(declaringClass.getName()),
+            member.name(),
+            declaringClass));
+    var result = field.get(isClass ? null : target);
+    return new JsonPrimitive(objects.retain(result));
+  }
+
+  static JsonElement javaToString(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args) {
+    args.expectSize(1);
+    var object = objects.getById(args.getStrictLong(0));
+    if (object != null) {
+      Class<?> targetClass = object.getClass();
+      checkJavaAccess(
+          policy,
+          new AccessRequest(
+              AccessKind.METHOD,
+              mappings.getPrettyClassName(targetClass.getName()),
+              "toString",
+              targetClass));
+    }
+    return new JsonPrimitive(object == null ? "null" : object.toString());
+  }
+
+  static JsonElement javaMethodNames(
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args) {
+    args.expectSize(1);
+    var object = objects.getById(args.getStrictLong(0));
+    if (object instanceof Class<?> klass) {
+      checkJavaAccess(
+          policy,
+          new AccessRequest(
+              AccessKind.CLASS, mappings.getPrettyClassName(klass.getName()), null, klass));
+      var array = new JsonArray();
+      mappings.getPrettyMethodNames(klass).stream().forEach(array::add);
+      return array;
+    } else {
+      throw new IllegalArgumentException(
+          String.format(
+              "Expected arg to java_method_names to be a handle to a Java"
+                  + " Class but got `%s` instead: %s",
+              object == null ? "null" : object.getClass().getName(), object));
+    }
+  }
 
   static JsonElement javaMember(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
     if (args.size() < 2 || args.size() > 3) {
@@ -3928,7 +4057,10 @@ public class Minescript {
   }
 
   static JsonElement javaFieldNames(
-      ResourceTracker<Object> objects, NameMappings mappings, ScriptFunctionCall.ArgList args) {
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args) {
     if (args.size() < 1 || args.size() > 2) {
       throw new IllegalArgumentException(
           "java_field_names expects 1 or 2 args (target[, of_instance]) but got " + args.size());
@@ -3944,6 +4076,10 @@ public class Minescript {
       klass = object.getClass();
     } else if (object instanceof Class<?> c) {
       klass = c;
+      checkJavaAccess(
+          policy,
+          new AccessRequest(
+              AccessKind.CLASS, mappings.getPrettyClassName(klass.getName()), null, klass));
     } else {
       throw new IllegalArgumentException(
           String.format(
@@ -3957,13 +4093,22 @@ public class Minescript {
   }
 
   static JsonElement javaNewArray(
-      ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
+      ResourceTracker<Object> objects,
+      NameMappings mappings,
+      JavaAccessPolicy policy,
+      ScriptFunctionCall.ArgList args) {
     if (args.size() == 0) {
       throw new IllegalArgumentException("java_new_array has 1 required arg but got no args");
     }
     long classHandle = args.getStrictLong(0);
     Object argId0 = classHandle == 0L ? Object.class : objects.getById(classHandle);
     if (argId0 instanceof Class<?> clazz) {
+      if (classHandle != 0L && !clazz.isPrimitive()) {
+        checkJavaAccess(
+            policy,
+            new AccessRequest(
+                AccessKind.CLASS, mappings.getPrettyClassName(clazz.getName()), null, clazz));
+      }
       int arraySize = args.size() - 1;
       Object specificArray = Array.newInstance(clazz, arraySize);
       if (clazz.isPrimitive()) {

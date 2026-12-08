@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minescript.common.mappings.NoNameMappings;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.Script;
 import org.pyjinn.parser.PyjinnParser;
 
@@ -73,6 +74,8 @@ public class PyjCallMethodTest {
     long arrId =
         Minescript.javaNewArray(
                 objects,
+                mappings,
+                JavaAccessPolicy.allowAll(),
                 new ScriptFunctionCall.ArgList("java_new_array", List.of(0L, strId, 0L)))
             .getAsLong();
     Object arrObj = objects.getById(arrId);
@@ -98,6 +101,7 @@ public class PyjCallMethodTest {
         Minescript.javaFieldNames(
                 objects,
                 mappings,
+                JavaAccessPolicy.allowAll(),
                 new ScriptFunctionCall.ArgList("java_field_names", List.of(pojoId, true)))
             .getAsJsonArray();
     var fieldNames = new ArrayList<String>();

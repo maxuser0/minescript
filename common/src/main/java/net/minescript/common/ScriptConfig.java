@@ -18,6 +18,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 import org.apache.logging.log4j.LogManager;
@@ -241,6 +242,10 @@ public class ScriptConfig {
 
   public List<String> supportedFileExtensions() {
     return fileExtensions;
+  }
+
+  public Set<String> configuredFileExtensions() {
+    return Collections.unmodifiableSet(fileTypeMap.keySet());
   }
 
   public Path resolveCommandPath(String command) {
