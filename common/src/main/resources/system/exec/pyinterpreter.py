@@ -199,7 +199,8 @@ def process_key_event(event: KeyEvent, local_vars):
     elif abs(event.time - last_code_time) < 0.5:
       if event.key == enter_key and event.action != 1 and event.screen is None:
         show_chat_screen(True, chat_prefix)
-    elif event.key == TAB_KEY and event.action == 1 and event.screen == "Chat screen":
+    elif (event.key == TAB_KEY and event.action == 1 and event.screen
+          and event.screen.lower() == "chat screen"):
       text, pos = chat_input()
       if text.startswith(chat_prefix) and pos == len(text):
         suffix = longest_trailing_subexpression(text[len(chat_prefix):])
@@ -226,8 +227,9 @@ def process_key_event(event: KeyEvent, local_vars):
         if match:
           text += match[len(partial):]
           set_chat_input(text, len(text), color)
-    elif event.action == 1 and event.screen == "Chat screen" and event.key not in (
-        LEFT_KEY, RIGHT_KEY) and chat_input()[0].startswith(chat_prefix):
+    elif (event.action == 1 and event.screen and event.screen.lower() == "chat screen"
+          and event.key not in (LEFT_KEY, RIGHT_KEY)
+          and chat_input()[0].startswith(chat_prefix)):
       set_chat_input(color=DEFAULT_TEXT_COLOR)
 
 
