@@ -7,7 +7,7 @@
 # make edits to this file, make sure to save a backup copy when upgrading to a
 # new version of Minescript.
 
-r"""interpreter v5.0 distributed via Minescript jar file
+r"""interpreter v5.1 distributed via Minescript jar file
 
 A Pyjinn REPL interpreter in the Minecraft chat.
 
@@ -28,9 +28,6 @@ Bring the interpreter to the foreground by pressing "i" while
 no GUI screens are visible.
 
 Typing "." at the ">>>" prompt exits the interpreter.
-
-Requires:
-  minescript v5.0
 
 Usage:
   ```
