@@ -9,6 +9,16 @@ repositories {
     mavenLocal()
 }
 
+configurations.configureEach {
+    resolutionStrategy.eachDependency { details ->
+        if (details.requested.group == 'org.lwjgl'
+                && details.requested.name == 'lwjgl-freetype'
+                && details.requested.version?.contains('-mojang-')) {
+            details.useVersion '3.4.1'
+        }
+    }
+}
+
 dependencies {
     minecraft "com.mojang:minecraft:${minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${fabric_loader_version}"
