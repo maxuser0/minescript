@@ -24,7 +24,6 @@ import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundChunksBiomesPacket;
 import net.minecraft.network.protocol.game.ClientboundClearTitlesPacket;
 import net.minecraft.network.protocol.game.ClientboundCommandSuggestionsPacket;
-import net.minecraft.network.protocol.game.ClientboundCommandsPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerClosePacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetDataPacket;
@@ -198,17 +197,17 @@ public abstract class ClientPacketListenerMixin {
     }
     var minecraft = Minecraft.getInstance();
     var level = minecraft.level;
-    var player = level.getEntity(packet.getPlayerId());
+    var player = level.getEntity(packet.playerId());
     if (player == null) {
-      LOGGER.warn("TakeItemEntity event got null player with ID {}", packet.getPlayerId());
+      LOGGER.warn("TakeItemEntity event got null player with ID {}", packet.playerId());
       return;
     }
-    var item = level.getEntity(packet.getItemId());
+    var item = level.getEntity(packet.itemId());
     if (item == null) {
-      LOGGER.warn("TakeItemEntity event got null item with ID {}", packet.getItemId());
+      LOGGER.warn("TakeItemEntity event got null item with ID {}", packet.itemId());
       return;
     }
-    Minescript.onTakeItemEvent(player, item, packet.getAmount());
+    Minescript.onTakeItemEvent(player, item, packet.amount());
   }
 
   @Inject(
@@ -713,14 +712,6 @@ public abstract class ClientPacketListenerMixin {
       cancellable = true)
   private void handleSelectAdvancementsTab(
       ClientboundSelectAdvancementsTabPacket packet, CallbackInfo ci) {
-    handleClientboundPacket((ClientPacketListener) (Object) this, packet, ci);
-  }
-
-  @Inject(
-      at = @At("HEAD"),
-      method = "handleCommands(Lnet/minecraft/network/protocol/game/ClientboundCommandsPacket;)V",
-      cancellable = true)
-  private void handleCommands(ClientboundCommandsPacket packet, CallbackInfo ci) {
     handleClientboundPacket((ClientPacketListener) (Object) this, packet, ci);
   }
 

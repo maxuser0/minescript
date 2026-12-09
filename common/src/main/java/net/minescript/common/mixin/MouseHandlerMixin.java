@@ -14,11 +14,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(MouseHandler.class)
 public abstract class MouseHandlerMixin {
-  @Shadow
-  public abstract double xpos();
+  @Shadow private double xpos;
 
-  @Shadow
-  public abstract double ypos();
+  @Shadow private double ypos;
 
   @Inject(
       at = @At("HEAD"),
@@ -27,6 +25,6 @@ public abstract class MouseHandlerMixin {
   private void onButton(long window, MouseButtonInfo mouseButtonInfo, int action, CallbackInfo ci) {
     int button = mouseButtonInfo.button();
     int modifiers = mouseButtonInfo.modifiers();
-    Minescript.onMouseClick(button, action, modifiers, this.xpos(), this.ypos());
+    Minescript.onMouseClick(button, action, modifiers, this.xpos, this.ypos);
   }
 }
