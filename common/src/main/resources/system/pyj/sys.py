@@ -6,7 +6,7 @@
 # make edits to this file, make sure to save a backup copy when upgrading to a
 # new version of Minescript.
 
-"""sys v5.0 distributed via Minescript jar file
+"""sys v5.1 distributed via Minescript jar file
 
 Minescript sys module for Pyjinn scripts, modeled after the Python sys module.
 The Python standard library is licensed under the Python Software Foundation License Agreement

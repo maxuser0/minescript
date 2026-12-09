@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024-2025 Greg Christiana <maxuser@minescript.net>
 # SPDX-License-Identifier: GPL-3.0-only
 
-r"""interpreter v5.0 distributed via Minescript jar file
+r"""interpreter v5.1 distributed via Minescript jar file
 
 A Python REPL interpreter in the Minecraft chat using
 Java reflection.
@@ -23,10 +23,6 @@ Bring the interpreter to the foreground by pressing "i" while
 no GUI screens are visible.
 
 Typing "." at the ">>>" prompt exits the interpreter.
-
-Requires:
-  minescript v5.0
-  java v5.0
 
 Usage:
   ```

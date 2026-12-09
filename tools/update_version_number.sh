@@ -107,7 +107,7 @@ if [ $fork_docs_only = 0 ]; then
       grep -H "$old_version_re" gradle.properties
     fi
 
-  for x in $(tools/find_version_number.sh $old_version -l |grep '\.py$'); do
+  for x in $(tools/find_version_number.sh $old_version -l |grep '\.pyj\?$'); do
       if [ $dry_run = 0 ]; then
         sed -i '' -e "s/v${old_version_re} /v${new_version} /" $x
       else
