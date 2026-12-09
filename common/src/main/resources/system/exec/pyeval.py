@@ -6,7 +6,7 @@
 # make edits to this file, make sure to save a backup copy when upgrading to a
 # new version of Minescript.
 
-r"""pyeval v5.0 distributed via Minescript jar file
+r"""pyeval v5.1 distributed via Minescript jar file
 
 Usage:
   \pyeval <pythonCode> [<line2> [<line3> ...]]
