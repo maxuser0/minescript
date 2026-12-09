@@ -6,7 +6,7 @@
 # make edits to this file, make sure to save a backup copy when upgrading to a
 # new version of Minescript.
 
-"""math v5.0 distributed via Minescript jar file
+"""math v5.1 distributed via Minescript jar file
 
 Minescript math module for Pyjinn scripts, modeled after the Python math module.
 The Python standard library is licensed under the Python Software Foundation License Agreement
