@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024-2025 Greg Christiana <maxuser@minescript.net>
 # SPDX-License-Identifier: GPL-3.0-only
 
-r"""pathlib v5.0 distributed via Minescript jar file
+r"""pathlib v5.1 distributed via Minescript jar file
 
 This library provides a subset of the functionality of the Python pathlib module.
 The Python standard library is licensed under the Python Software Foundation License Agreement
