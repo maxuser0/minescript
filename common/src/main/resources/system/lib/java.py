@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024-2025 Greg Christiana <maxuser@minescript.net>
 # SPDX-License-Identifier: GPL-3.0-only
 
-r"""java v5.0 distributed via Minescript jar file
+r"""java v5.1 distributed via Minescript jar file
 
 Library for using Java reflection from Python, wrapping
 the low-level Java API script functions (`java_*`).

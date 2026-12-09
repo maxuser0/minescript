@@ -1,4 +1,4 @@
-## Minescript v5.0 docs
+## Minescript v5.1 docs
 
 Table of contents:
 
