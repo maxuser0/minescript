@@ -911,7 +911,8 @@ public class Minescript {
     var accessPolicy =
         config
             .javaAccessConfig()
-            .createPolicyForScript(/* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
+            .createPolicyForScript(
+                /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
     return PyjinnScript.loadScript(
         argv,
         scriptCode,
@@ -2374,7 +2375,7 @@ public class Minescript {
     keyBinds.put(keyMappingName, key);
   }
 
-  private static void pressKeyBind(String keyMappingName, boolean pressed) {
+  public static void pressKeyBind(String keyMappingName, boolean pressed) {
     var key = keyBinds.get(keyMappingName);
     if (key == null) {
       throw new IllegalArgumentException(
@@ -2388,14 +2389,6 @@ public class Minescript {
     } else {
       KeyMapping.set(key, false);
     }
-  }
-
-  private static ScriptValue doPlayerAction(
-      String functionName, KeyMapping keyMapping, ScriptFunctionCall.ArgList args) {
-    args.expectSize(1);
-    boolean pressed = args.getBoolean(0);
-    pressKeyBind(keyMapping.getName(), pressed);
-    return ScriptValue.TRUE;
   }
 
   public static String getWorldName() {
@@ -2482,8 +2475,7 @@ public class Minescript {
     String hint =
         "\n  To allow in config.txt: \"%s\""
             .formatted(ScriptExceptionHandler.formatAllowRule(denied.request()));
-    String message =
-        denied.getMessage() == null ? hint.stripLeading() : denied.getMessage() + hint;
+    String message = denied.getMessage() == null ? hint.stripLeading() : denied.getMessage() + hint;
     var withHint = new JavaAccessDeniedException(denied.request(), message);
     withHint.setStackTrace(denied.getStackTrace());
     job.raiseException(funcCallId, withHint);
@@ -2509,12 +2501,7 @@ public class Minescript {
     eventDispatcher.addListener(jobOpId, listenerArgs, listener);
   }
 
-  /**
-   * Executes a Minescript command (if prefixed with {@code \}) or a Minecraft command.
-   *
-   * <p>Exposed separately from {@link #call} so Pyjinn {@code JavaAccessRules} policies can allow
-   * or deny {@code net.minescript.common.Minescript::execute} independently.
-   */
+  /** Executes a Minescript command (if prefixed with {@code \}) or a Minecraft command. */
   public static void execute(String command) {
     if (command.startsWith("\\")) {
       runMinescriptCommand(command.substring(1));
@@ -2523,19 +2510,687 @@ public class Minescript {
     }
   }
 
-  /** Call script function. Intended as a helper for Pyjinn scripts. */
-  public static Object call(JobControl job, long funcCallId, String function, List<?> args)
-      throws Exception {
-    if ("execute".equals(function)) {
-      throw new IllegalArgumentException(
-          "Minescript.call() does not support 'execute'; use Minescript.execute() instead");
-    }
-    var functionCall = new ScriptFunctionCall(function, args);
-    if (runNoReturnScriptFunction(functionCall)) {
-      return null;
+  public static void echo(String message) {
+    processPlainText(message);
+  }
+
+  public static void echoJson(String jsonText) {
+    processJsonFormattedText(jsonText);
+  }
+
+  public static void chat(String message) {
+    processChatMessage(message);
+  }
+
+  public static void log(String message) {
+    LOGGER.info(message);
+  }
+
+  public static boolean screenshot(JobControl job, String filename) {
+    if (filename != null) {
+      if (filename.contains(File.separator)) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`screenshot` does not support filenames with `%s` character.", File.separator));
+      }
+      int length = filename.length();
+      if (length > 4 && !filename.substring(length - 4).toLowerCase().equals(".png")) {
+        filename += ".png";
+      }
     }
 
-    return runScriptFunction(job, funcCallId, functionCall).get();
+    var minecraft = Minecraft.getInstance();
+    Screenshot.grab(
+        minecraft.gameDirectory,
+        filename,
+        minecraft.gameRenderer.mainRenderTarget(),
+        /* downScale= */ 1,
+        message -> {
+          if (job != null) {
+            job.log(message.getString());
+          } else {
+            systemMessageQueue.logUserInfo("{}", message.getString());
+          }
+        });
+    return true;
+  }
+
+  public static JobInfo[] jobInfo(JobControl job) {
+    var result = new ArrayList<JobInfo>();
+    jobs.getMap().entrySet().stream()
+        .sorted(Map.Entry.comparingByKey())
+        .map(Map.Entry::getValue)
+        .forEach(
+            j -> {
+              Path path = j.boundCommand().scriptPath();
+              result.add(
+                  new JobInfo(
+                      j.jobId(),
+                      j.boundCommand().command(),
+                      path == null ? null : path.toString(),
+                      j.state().name(),
+                      j.parentJobId().orElse(null),
+                      j == job));
+            });
+    return result.toArray(JobInfo[]::new);
+  }
+
+  public static String playerName() {
+    return Minecraft.getInstance().player.getName().getString();
+  }
+
+  public static Double[] playerPosition() {
+    var player = Minecraft.getInstance().player;
+    return new Double[] {player.getX(), player.getY(), player.getZ()};
+  }
+
+  public static HandItems playerHandItems() {
+    var minecraft = Minecraft.getInstance();
+    var world = minecraft.level;
+    var player = minecraft.player;
+    var handItems = new HandItems();
+    handItems.main_hand =
+        ItemStackData.of(
+            player.getMainHandItem(), OptionalInt.empty(), false, world.registryAccess());
+    handItems.off_hand =
+        ItemStackData.of(
+            player.getOffhandItem(), OptionalInt.empty(), false, world.registryAccess());
+    return handItems;
+  }
+
+  public static ItemStackData[] playerInventory() {
+    var minecraft = Minecraft.getInstance();
+    var world = minecraft.level;
+    var player = minecraft.player;
+    var inventory = player.getInventory();
+    var result = new ArrayList<ItemStackData>();
+    int selectedSlot = inventory.getSelectedSlot();
+    for (int i = 0; i < inventory.getContainerSize(); i++) {
+      var itemStack = inventory.getItem(i);
+      if (itemStack.getCount() > 0) {
+        result.add(
+            ItemStackData.of(
+                itemStack, OptionalInt.of(i), i == selectedSlot, world.registryAccess()));
+      }
+    }
+    return result.toArray(ItemStackData[]::new);
+  }
+
+  public static int playerInventorySlotToHotbar(int slot) {
+    var minecraft = Minecraft.getInstance();
+    var player = minecraft.player;
+    var inventory = player.getInventory();
+    var menu = player.containerMenu;
+    int menuSlot =
+        menu.findSlot(inventory, slot)
+            .orElseThrow(
+                () ->
+                    new IllegalArgumentException(
+                        "Inventory slot " + slot + " is not available in the current menu"));
+    int selectedSlot = inventory.getSelectedSlot();
+    minecraft.gameMode.handleContainerInput(
+        menu.containerId, menuSlot, selectedSlot, ContainerInput.SWAP, player);
+    return selectedSlot;
+  }
+
+  public static int playerInventorySelectSlot(int slot) {
+    var inventory = Minecraft.getInstance().player.getInventory();
+    int previouslySelectedSlot = inventory.getSelectedSlot();
+    inventory.setSelectedSlot(slot);
+    return previouslySelectedSlot;
+  }
+
+  public static void playerPressForward(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyUp.getName(), pressed);
+  }
+
+  public static void playerPressBackward(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyDown.getName(), pressed);
+  }
+
+  public static void playerPressLeft(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyLeft.getName(), pressed);
+  }
+
+  public static void playerPressRight(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyRight.getName(), pressed);
+  }
+
+  public static void playerPressJump(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyJump.getName(), pressed);
+  }
+
+  public static void playerPressSprint(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keySprint.getName(), pressed);
+  }
+
+  public static void playerPressSneak(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyShift.getName(), pressed);
+  }
+
+  public static void playerPressPickItem(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyPickItem.getName(), pressed);
+  }
+
+  public static void playerPressUse(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyUse.getName(), pressed);
+  }
+
+  public static void playerPressAttack(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyAttack.getName(), pressed);
+  }
+
+  public static void playerPressSwapHands(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keySwapOffhand.getName(), pressed);
+  }
+
+  public static void playerPressDrop(boolean pressed) {
+    pressKeyBind(Minecraft.getInstance().options.keyDrop.getName(), pressed);
+  }
+
+  public static Float[] playerOrientation() {
+    var player = Minecraft.getInstance().player;
+    return new Float[] {player.getYRot(), player.getXRot()};
+  }
+
+  public static boolean playerSetOrientation(double yaw, double pitch) {
+    var player = Minecraft.getInstance().player;
+    player.setYRot((float) yaw);
+    player.setXRot((float) pitch);
+    return true;
+  }
+
+  public static TargetedBlock playerGetTargetedBlock(double maxDistance) {
+    // See minecraft.client.gui.hud.DebugHud for implementation of F3 debug screen.
+    var minecraft = Minecraft.getInstance();
+    var player = minecraft.player;
+    var entity = minecraft.getCameraEntity();
+    var blockHit = entity.pick(maxDistance, 0.0f, false);
+    if (blockHit.getType() == HitResult.Type.BLOCK) {
+      var hitResult = (BlockHitResult) blockHit;
+      var blockPos = hitResult.getBlockPos();
+      double playerDistance =
+          Math3d.computeDistance(
+              player.getX(),
+              player.getY(),
+              player.getZ(),
+              blockPos.getX(),
+              blockPos.getY(),
+              blockPos.getZ());
+      Level level = minecraft.level;
+      String block = BlockPositionReader.getBlockStateString(level, blockPos);
+      var targetedBlock = new TargetedBlock();
+      targetedBlock.position[0] = blockPos.getX();
+      targetedBlock.position[1] = blockPos.getY();
+      targetedBlock.position[2] = blockPos.getZ();
+      targetedBlock.distance = playerDistance;
+      targetedBlock.side = hitResult.getDirection().toString();
+      targetedBlock.type = block;
+      return targetedBlock;
+    } else {
+      return null;
+    }
+  }
+
+  public static EntityData playerGetTargetedEntity(double maxDistance, boolean nbt) {
+    var player = Minecraft.getInstance().player;
+    return DebugRenderer.getTargetedEntity(player, (int) maxDistance)
+        .map(e -> new EntityExporter(entityPositionInterpolation(), nbt).export(e))
+        .orElse(null);
+  }
+
+  public static float playerHealth() {
+    return Minecraft.getInstance().player.getHealth();
+  }
+
+  public static EntityData player(boolean nbt) {
+    var player = Minecraft.getInstance().player;
+    return new EntityExporter(entityPositionInterpolation(), nbt).export(player);
+  }
+
+  public static EntityData[] players(
+      boolean nbt,
+      String uuid,
+      String name,
+      Object position,
+      Object offset,
+      Number minDistance,
+      Number maxDistance,
+      String sort,
+      Number limit) {
+    var world = Minecraft.getInstance().level;
+    return selectEntities(
+        "players",
+        world.players(),
+        nbt,
+        uuid,
+        name,
+        /* type= */ null,
+        position,
+        offset,
+        minDistance,
+        maxDistance,
+        sort,
+        limit);
+  }
+
+  public static EntityData[] entities(
+      boolean nbt,
+      String uuid,
+      String name,
+      String type,
+      Object position,
+      Object offset,
+      Number minDistance,
+      Number maxDistance,
+      String sort,
+      Number limit) {
+    var world = Minecraft.getInstance().level;
+    return selectEntities(
+        "entities",
+        world.entitiesForRendering(),
+        nbt,
+        uuid,
+        name,
+        type,
+        position,
+        offset,
+        minDistance,
+        maxDistance,
+        sort,
+        limit);
+  }
+
+  private static EntityData[] selectEntities(
+      String functionName,
+      Iterable<? extends Entity> sourceEntities,
+      boolean nbt,
+      String uuid,
+      String name,
+      String type,
+      Object position,
+      Object offset,
+      Number minDistance,
+      Number maxDistance,
+      String sort,
+      Number limit) {
+    Optional<List<Double>> pos =
+        toOptionalDoubleListWithSize(functionName, "position", position, 3);
+    Optional<List<Double>> off = toOptionalDoubleListWithSize(functionName, "offset", offset, 3);
+    OptionalDouble minDist =
+        minDistance == null ? OptionalDouble.empty() : OptionalDouble.of(minDistance.doubleValue());
+    OptionalDouble maxDist =
+        maxDistance == null ? OptionalDouble.empty() : OptionalDouble.of(maxDistance.doubleValue());
+    Optional<EntitySelection.SortType> sortType =
+        sort == null
+            ? Optional.empty()
+            : Optional.of(EntitySelection.SortType.valueOf(sort.toUpperCase()));
+    OptionalInt limitInt =
+        limit == null
+            ? OptionalInt.empty()
+            : OptionalInt.of(
+                ScriptFunctionCall.ArgList.getStrictIntValue(limit)
+                    .orElseThrow(
+                        () ->
+                            new IllegalArgumentException(
+                                String.format(
+                                    "`%s` expected limit to be int but got: %s",
+                                    functionName, limit))));
+    return new EntityExporter(entityPositionInterpolation(), nbt)
+        .export(
+            new EntitySelection(
+                    Optional.ofNullable(uuid),
+                    Optional.ofNullable(name),
+                    Optional.ofNullable(type),
+                    pos,
+                    off,
+                    minDist,
+                    maxDist,
+                    sortType,
+                    limitInt)
+                .selectFrom(sourceEntities));
+  }
+
+  public static VersionInfo versionInfo() throws Exception {
+    var minecraft = Minecraft.getInstance();
+    var result = new VersionInfo();
+    result.minecraft = SharedConstants.getCurrentVersion().name();
+    result.minescript = Minescript.version;
+    result.mod_loader = platform.modLoaderName();
+    result.launcher = minecraft.getLaunchedVersion();
+    result.os_name = System.getProperty("os.name");
+    result.os_version = System.getProperty("os.version");
+    result.minecraft_class_name = Minecraft.class.getName();
+    result.pyjinn = Script.versionInfo().toString();
+    return result;
+  }
+
+  public static WorldInfo worldInfo() {
+    var minecraft = Minecraft.getInstance();
+    var world = minecraft.level;
+    var levelProperties = world.getLevelData();
+    var difficulty = levelProperties.getDifficulty();
+    var serverData = minecraft.getCurrentServer();
+    var serverAddress = serverData == null ? "localhost" : serverData.ip;
+
+    var result = new WorldInfo();
+    result.game_ticks = levelProperties.getGameTime();
+    result.raining = world.isRaining();
+    result.thundering = world.isThundering();
+    world
+        .registryAccess()
+        .get(Timelines.OVERWORLD_DAY)
+        .ifPresent(
+            timeline -> {
+              result.day_ticks =
+                  ((Timeline) timeline.value()).getCurrentTicks(world.clockManager());
+            });
+
+    var spawnPos = levelProperties.getRespawnData().globalPos().pos();
+    result.spawn[0] = spawnPos.getX();
+    result.spawn[1] = spawnPos.getY();
+    result.spawn[2] = spawnPos.getZ();
+
+    result.hardcore = levelProperties.isHardcore();
+    result.difficulty = difficulty.getSerializedName();
+    result.name = getWorldName();
+    result.address = serverAddress;
+    var dimensionKey = world.dimension().toString();
+    result.dimension =
+        dimensionKey.substring(dimensionKey.lastIndexOf('/') + 2, dimensionKey.length() - 1);
+    return result;
+  }
+
+  public static ScoreboardData getScoreboard() {
+    var world = Minecraft.getInstance().level;
+    var scoreboard = world.getScoreboard();
+    var objective = scoreboard.getDisplayObjective(net.minecraft.world.scores.DisplaySlot.SIDEBAR);
+    if (objective == null) {
+      return null;
+    }
+    var playerScores = scoreboard.listPlayerScores(objective);
+    var entries = new ArrayList<ScoreboardEntry>();
+    for (var playerScore : playerScores) {
+      String owner = playerScore.owner();
+      int score = playerScore.value();
+      // Get the display text by checking if the owner belongs to a team
+      // Servers often use teams to set the visible text via prefix/suffix
+      var team = scoreboard.getPlayersTeam(owner);
+      String displayText;
+      if (team != null) {
+        // Team exists - get prefix + suffix which contains the visible text
+        var prefix = team.getPlayerPrefix();
+        var suffix = team.getPlayerSuffix();
+        String prefixStr = prefix != null ? prefix.getString() : "";
+        String suffixStr = suffix != null ? suffix.getString() : "";
+        displayText = prefixStr + suffixStr;
+        // If still empty, fall back to owner name
+        if (displayText.isEmpty()) {
+          var ownerName = playerScore.ownerName();
+          displayText = ownerName != null ? ownerName.getString() : owner;
+        }
+      } else {
+        // No team - use ownerName if available, otherwise owner
+        var ownerName = playerScore.ownerName();
+        displayText = ownerName != null ? ownerName.getString() : owner;
+      }
+      entries.add(new ScoreboardEntry(owner, score, displayText));
+    }
+    Collections.sort(entries, (a, b) -> Integer.compare(b.score, a.score));
+    return new ScoreboardData(
+        objective.getName(),
+        objective.getDisplayName().getString(),
+        entries.toArray(ScoreboardEntry[]::new));
+  }
+
+  public static String getBlock(int x, int y, int z) {
+    Level level = Minecraft.getInstance().level;
+    return BlockPositionReader.getBlockStateString(level, new BlockPos(x, y, z));
+  }
+
+  public static String[] getBlockList(Object positions) {
+    return BlockSequenceReader.toStringArray(Minecraft.getInstance().level, positions);
+  }
+
+  public static BlockRegion getBlockRegion(Object pos1, Object pos2, boolean safetyLimit) {
+    var minPos = toIntListWithSize("get_block_region", "min_pos", pos1, 3);
+    var maxPos = toIntListWithSize("get_block_region", "max_pos", pos2, 3);
+    final int numBlocks =
+        (Math.abs(minPos.get(0) - maxPos.get(0)) + 1)
+            * (Math.abs(minPos.get(1) - maxPos.get(1)) + 1)
+            * (Math.abs(minPos.get(2) - maxPos.get(2)) + 1);
+    String[] blocks = new String[numBlocks];
+    var blockReader =
+        BlockRegionReader.withBounds(
+            minPos.get(0),
+            minPos.get(1),
+            minPos.get(2),
+            maxPos.get(0),
+            maxPos.get(1),
+            maxPos.get(2),
+            safetyLimit);
+    blockReader.readBlocks(new BlockRegionConsumer(blocks));
+    var blockRegion = new BlockRegion();
+    blockRegion.min_pos = new int[] {blockReader.xMin(), blockReader.yMin(), blockReader.zMin()};
+    blockRegion.max_pos = new int[] {blockReader.xMax(), blockReader.yMax(), blockReader.zMax()};
+    blockRegion.blocks = blocks;
+    return blockRegion;
+  }
+
+  public static String screenName() {
+    return getScreenName().orElse(null);
+  }
+
+  public static boolean showChatScreen(boolean show, String prompt) {
+    var minecraft = Minecraft.getInstance();
+    var screen = minecraft.gui.screen();
+    if (show) {
+      if (screen == null) {
+        minecraft.gui.setScreen(new ChatScreen("", /* isDraft= */ false));
+      }
+      if (prompt != null && checkChatScreenInput()) {
+        chatEditBox.setValue(prompt);
+      }
+      return true;
+    } else {
+      if (screen != null && screen instanceof ChatScreen) {
+        screen.onClose();
+        return true;
+      } else {
+        return false;
+      }
+    }
+  }
+
+  public static void appendChatHistory(String message) {
+    Minecraft.getInstance().gui.hud.getChat().addRecentChat(message);
+  }
+
+  public static Object[] chatInput() {
+    return new Object[] {chatEditBox.getValue(), chatEditBox.getCursorPosition()};
+  }
+
+  public static void setChatInput(String text, Number position, Number color) {
+    if (text != null) {
+      chatEditBox.setValue(text);
+    }
+    if (position != null) {
+      int pos =
+          ScriptFunctionCall.ArgList.getStrictIntValue(position)
+              .orElseThrow(
+                  () ->
+                      new IllegalArgumentException(
+                          "`set_chat_input` expected position to be int but got: " + position));
+      chatEditBox.setCursorPosition(pos);
+    }
+    if (color != null) {
+      int rgb =
+          ScriptFunctionCall.ArgList.getStrictIntValue(color)
+              .orElseThrow(
+                  () ->
+                      new IllegalArgumentException(
+                          "`set_chat_input` expected color to be int but got: " + color));
+      // If the high byte (alpha) is zero, promote to 0xFF so it's fully opaque
+      // instead of fully invsible.
+      if ((rgb & 0xFF000000) == 0) {
+        rgb |= 0xFF000000;
+      }
+      chatEditBox.setTextColor(rgb);
+    }
+  }
+
+  public static ItemStackData[] containerGetItems() {
+    var minecraft = Minecraft.getInstance();
+    var world = minecraft.level;
+    Screen screen = minecraft.gui.screen();
+    if (screen instanceof AbstractContainerScreen<?> handledScreen) {
+      AbstractContainerMenu screenHandler = handledScreen.getMenu();
+      Slot[] slots = screenHandler.slots.toArray(new Slot[0]);
+      var result = new ArrayList<ItemStackData>();
+      for (Slot slot : slots) {
+        ItemStack itemStack = slot.getItem();
+        if (itemStack.isEmpty()) {
+          continue;
+        }
+        result.add(
+            ItemStackData.of(itemStack, OptionalInt.of(slot.index), false, world.registryAccess()));
+      }
+      return result.toArray(ItemStackData[]::new);
+    } else {
+      return null;
+    }
+  }
+
+  public static boolean playerLookAt(double x, double y, double z) {
+    Minecraft.getInstance().player.lookAt(EntityAnchorArgument.Anchor.EYES, new Vec3(x, y, z));
+    return true;
+  }
+
+  private static List<Integer> toIntListWithSize(
+      String functionName, String argName, Object value, int expectedSize) {
+    final List<?> list;
+    if (value instanceof Script.PyjList pyjList) {
+      list = Script.getJavaList(pyjList);
+    } else if (value instanceof Script.PyjTuple pyjTuple) {
+      list = Arrays.asList(Script.getJavaArray(pyjTuple));
+    } else if (value instanceof int[] array) {
+      if (array.length != expectedSize) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d ints but got array of length %d",
+                functionName, argName, expectedSize, array.length));
+      }
+      List<Integer> intList = new ArrayList<>(expectedSize);
+      for (int i : array) {
+        intList.add(i);
+      }
+      return intList;
+    } else if (value instanceof Object[] array) {
+      list = Arrays.asList(array);
+    } else if (value instanceof List<?> javaList) {
+      list = javaList;
+    } else {
+      throw new IllegalArgumentException(
+          String.format(
+              "`%s` expected %s to be list of %d ints but got: %s",
+              functionName, argName, expectedSize, value));
+    }
+
+    if (list.size() != expectedSize) {
+      throw new IllegalArgumentException(
+          String.format(
+              "`%s` expected %s to be list of %d ints but got: %s",
+              functionName, argName, expectedSize, list));
+    }
+    List<Integer> intList = new ArrayList<>(expectedSize);
+    for (var element : list) {
+      var asInt = ScriptFunctionCall.ArgList.getStrictIntValue(element);
+      if (asInt.isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d ints but got: %s",
+                functionName, argName, expectedSize, list));
+      }
+      intList.add(asInt.getAsInt());
+    }
+    return intList;
+  }
+
+  private static Optional<List<Double>> toOptionalDoubleListWithSize(
+      String functionName, String argName, Object value, int expectedSize) {
+    if (value == null) {
+      return Optional.empty();
+    }
+    final List<?> list;
+    if (value instanceof Script.PyjList pyjList) {
+      list = Script.getJavaList(pyjList);
+    } else if (value instanceof Script.PyjTuple pyjTuple) {
+      list = Arrays.asList(Script.getJavaArray(pyjTuple));
+    } else if (value instanceof double[] array) {
+      if (array.length != expectedSize) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d floats but got array of length %d",
+                functionName, argName, expectedSize, array.length));
+      }
+      List<Double> doubleList = new ArrayList<>(expectedSize);
+      for (double d : array) {
+        doubleList.add(d);
+      }
+      return Optional.of(doubleList);
+    } else if (value instanceof float[] array) {
+      if (array.length != expectedSize) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d floats but got array of length %d",
+                functionName, argName, expectedSize, array.length));
+      }
+      List<Double> doubleList = new ArrayList<>(expectedSize);
+      for (float f : array) {
+        doubleList.add((double) f);
+      }
+      return Optional.of(doubleList);
+    } else if (value instanceof int[] array) {
+      if (array.length != expectedSize) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d floats but got array of length %d",
+                functionName, argName, expectedSize, array.length));
+      }
+      List<Double> doubleList = new ArrayList<>(expectedSize);
+      for (int i : array) {
+        doubleList.add((double) i);
+      }
+      return Optional.of(doubleList);
+    } else if (value instanceof Object[] array) {
+      list = Arrays.asList(array);
+    } else if (value instanceof List<?> javaList) {
+      list = javaList;
+    } else {
+      throw new IllegalArgumentException(
+          String.format(
+              "`%s` expected %s to be list of %d floats but got: %s",
+              functionName, argName, expectedSize, value));
+    }
+
+    if (list.size() != expectedSize) {
+      throw new IllegalArgumentException(
+          String.format(
+              "`%s` expected %s to be list of %d floats but got: %s",
+              functionName, argName, expectedSize, list));
+    }
+    List<Double> doubleList = new ArrayList<>(expectedSize);
+    for (var element : list) {
+      var asDouble = ScriptFunctionCall.ArgList.getDoubleValue(element);
+      if (asDouble.isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format(
+                "`%s` expected %s to be list of %d floats but got: %s",
+                functionName, argName, expectedSize, list));
+      }
+      doubleList.add(asDouble.getAsDouble());
+    }
+    return Optional.of(doubleList);
   }
 
   private static class BlockRegionConsumer implements BlockRegionReader.BlockConsumer {
@@ -2565,75 +3220,36 @@ public class Minescript {
 
   private static ScriptValue runScriptFunction(
       JobControl job, long funcCallId, ScriptFunctionCall functionCall) throws Exception {
-    var minecraft = Minecraft.getInstance();
-    var world = minecraft.level;
-    var player = minecraft.player;
-    var options = minecraft.options;
     final String functionName = functionCall.name();
     final ScriptFunctionCall.ArgList args = functionCall.args();
 
     switch (functionName) {
       case "player_position":
-        {
-          args.expectSize(0);
-          return ScriptValue.of(new Double[] {player.getX(), player.getY(), player.getZ()});
-        }
+        args.expectSize(0);
+        return ScriptValue.of(playerPosition());
 
       case "player_name":
         args.expectSize(0);
-        return ScriptValue.of(player.getName().getString());
+        return ScriptValue.of(playerName());
 
       case "getblock":
         {
           args.expectSize(3);
-          Level level = minecraft.level;
-          int arg0 = args.getConvertibleInt(0);
-          int arg1 = args.getConvertibleInt(1);
-          int arg2 = args.getConvertibleInt(2);
           String block =
-              BlockPositionReader.getBlockStateString(level, new BlockPos(arg0, arg1, arg2));
-          if (block != null) {
-            return ScriptValue.of(block);
-          } else {
-            return ScriptValue.NULL;
-          }
+              getBlock(
+                  args.getConvertibleInt(0), args.getConvertibleInt(1), args.getConvertibleInt(2));
+          return block != null ? ScriptValue.of(block) : ScriptValue.NULL;
         }
 
       case "getblocklist":
-        {
-          args.expectSize(1);
-          return ScriptValue.of(BlockSequenceReader.toStringArray(minecraft.level, args.get(0)));
-        }
+        args.expectSize(1);
+        return ScriptValue.of(getBlockList(args.get(0)));
 
       case "get_block_region":
-        {
-          args.expectArgs("min_pos", "max_pos", "safety_limit");
-          var pos1 = args.getIntListWithSize(0, 3);
-          var pos2 = args.getIntListWithSize(1, 3);
-          boolean safetyLimit = args.getBoolean(2);
-          final int numBlocks =
-              (Math.abs(pos1.get(0) - pos2.get(0)) + 1)
-                  * (Math.abs(pos1.get(1) - pos2.get(1)) + 1)
-                  * (Math.abs(pos1.get(2) - pos2.get(2)) + 1);
-          String[] blocks = new String[numBlocks];
-          var blockReader =
-              BlockRegionReader.withBounds(
-                  pos1.get(0),
-                  pos1.get(1),
-                  pos1.get(2),
-                  pos2.get(0),
-                  pos2.get(1),
-                  pos2.get(2),
-                  safetyLimit);
-          blockReader.readBlocks(new BlockRegionConsumer(blocks));
-          var blockRegion = new BlockRegion();
-          blockRegion.min_pos =
-              new int[] {blockReader.xMin(), blockReader.yMin(), blockReader.zMin()};
-          blockRegion.max_pos =
-              new int[] {blockReader.xMax(), blockReader.yMax(), blockReader.zMax()};
-          blockRegion.blocks = blocks;
-          return ScriptValue.of(blockRegion);
-        }
+        args.expectArgs("min_pos", "max_pos", "safety_limit");
+        return ScriptValue.of(
+            getBlockRegion(
+                args.getIntListWithSize(0, 3), args.getIntListWithSize(1, 3), args.getBoolean(2)));
 
       case "unregister_event_handler":
         {
@@ -2664,62 +3280,20 @@ public class Minescript {
         }
 
       case "player_hand_items":
-        {
-          args.expectSize(0);
-          var handItems = new HandItems();
-          handItems.main_hand =
-              ItemStackData.of(
-                  player.getMainHandItem(), OptionalInt.empty(), false, world.registryAccess());
-          handItems.off_hand =
-              ItemStackData.of(
-                  player.getOffhandItem(), OptionalInt.empty(), false, world.registryAccess());
-          return ScriptValue.of(handItems);
-        }
+        args.expectSize(0);
+        return ScriptValue.of(playerHandItems());
 
       case "player_inventory":
-        {
-          args.expectSize(0);
-          var inventory = player.getInventory();
-          var result = new ArrayList<ItemStackData>();
-          int selectedSlot = inventory.getSelectedSlot();
-          for (int i = 0; i < inventory.getContainerSize(); i++) {
-            var itemStack = inventory.getItem(i);
-            if (itemStack.getCount() > 0) {
-              result.add(
-                  ItemStackData.of(
-                      itemStack, OptionalInt.of(i), i == selectedSlot, world.registryAccess()));
-            }
-          }
-          return ScriptValue.of(result.toArray(ItemStackData[]::new));
-        }
+        args.expectSize(0);
+        return ScriptValue.of(playerInventory());
 
       case "player_inventory_slot_to_hotbar":
-        {
-          args.expectSize(1);
-          int slot = args.getStrictInt(0);
-          var inventory = player.getInventory();
-          var menu = player.containerMenu;
-          int menuSlot =
-              menu.findSlot(inventory, slot)
-                  .orElseThrow(
-                      () ->
-                          new IllegalArgumentException(
-                              "Inventory slot " + slot + " is not available in the current menu"));
-          int selectedSlot = inventory.getSelectedSlot();
-          minecraft.gameMode.handleContainerInput(
-              menu.containerId, menuSlot, selectedSlot, ContainerInput.SWAP, player);
-          return ScriptValue.of(selectedSlot);
-        }
+        args.expectSize(1);
+        return ScriptValue.of(playerInventorySlotToHotbar(args.getStrictInt(0)));
 
       case "player_inventory_select_slot":
-        {
-          args.expectSize(1);
-          int slot = args.getStrictInt(0);
-          var inventory = player.getInventory();
-          int previouslySelectedSlot = inventory.getSelectedSlot();
-          inventory.setSelectedSlot(slot);
-          return ScriptValue.of(previouslySelectedSlot);
-        }
+        args.expectSize(1);
+        return ScriptValue.of(playerInventorySelectSlot(args.getStrictInt(0)));
 
       case "press_key_bind":
         args.expectSize(2);
@@ -2727,111 +3301,93 @@ public class Minescript {
         return ScriptValue.TRUE;
 
       case "player_press_forward":
-        return doPlayerAction(functionName, options.keyUp, args);
+        args.expectSize(1);
+        playerPressForward(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_backward":
-        return doPlayerAction(functionName, options.keyDown, args);
+        args.expectSize(1);
+        playerPressBackward(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_left":
-        return doPlayerAction(functionName, options.keyLeft, args);
+        args.expectSize(1);
+        playerPressLeft(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_right":
-        return doPlayerAction(functionName, options.keyRight, args);
+        args.expectSize(1);
+        playerPressRight(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_jump":
-        return doPlayerAction(functionName, options.keyJump, args);
+        args.expectSize(1);
+        playerPressJump(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_sprint":
-        return doPlayerAction(functionName, options.keySprint, args);
+        args.expectSize(1);
+        playerPressSprint(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_sneak":
-        return doPlayerAction(functionName, options.keyShift, args);
+        args.expectSize(1);
+        playerPressSneak(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_pick_item":
-        return doPlayerAction(functionName, options.keyPickItem, args);
+        args.expectSize(1);
+        playerPressPickItem(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_use":
-        return doPlayerAction(functionName, options.keyUse, args);
+        args.expectSize(1);
+        playerPressUse(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_attack":
-        return doPlayerAction(functionName, options.keyAttack, args);
+        args.expectSize(1);
+        playerPressAttack(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_swap_hands":
-        return doPlayerAction(functionName, options.keySwapOffhand, args);
+        args.expectSize(1);
+        playerPressSwapHands(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_press_drop":
-        return doPlayerAction(functionName, options.keyDrop, args);
+        args.expectSize(1);
+        playerPressDrop(args.getBoolean(0));
+        return ScriptValue.TRUE;
 
       case "player_orientation":
-        {
-          args.expectSize(0);
-          return ScriptValue.of(new Float[] {player.getYRot(), player.getXRot()});
-        }
+        args.expectSize(0);
+        return ScriptValue.of(playerOrientation());
 
       case "player_set_orientation":
-        {
-          args.expectSize(2);
-          Double yaw = args.getDouble(0);
-          Double pitch = args.getDouble(1);
-          player.setYRot(yaw.floatValue());
-          player.setXRot(pitch.floatValue());
-          return ScriptValue.TRUE;
-        }
+        args.expectSize(2);
+        return ScriptValue.of(playerSetOrientation(args.getDouble(0), args.getDouble(1)));
 
       case "player_get_targeted_block":
         {
-          // See minecraft.client.gui.hud.DebugHud for implementation of F3 debug screen.
           args.expectSize(1);
-          double maxDistance = args.getDouble(0);
-          var entity = minecraft.getCameraEntity();
-          var blockHit = entity.pick(maxDistance, 0.0f, false);
-          if (blockHit.getType() == HitResult.Type.BLOCK) {
-            var hitResult = (BlockHitResult) blockHit;
-            var blockPos = hitResult.getBlockPos();
-            double playerDistance =
-                Math3d.computeDistance(
-                    player.getX(),
-                    player.getY(),
-                    player.getZ(),
-                    blockPos.getX(),
-                    blockPos.getY(),
-                    blockPos.getZ());
-            Level level = minecraft.level;
-            String block = BlockPositionReader.getBlockStateString(level, blockPos);
-            var targetedBlock = new TargetedBlock();
-            targetedBlock.position[0] = blockPos.getX();
-            targetedBlock.position[1] = blockPos.getY();
-            targetedBlock.position[2] = blockPos.getZ();
-            targetedBlock.distance = playerDistance;
-            targetedBlock.side = hitResult.getDirection().toString();
-            targetedBlock.type = block;
-            return ScriptValue.of(targetedBlock);
-          } else {
-            return ScriptValue.NULL;
-          }
+          var targetedBlock = playerGetTargetedBlock(args.getDouble(0));
+          return targetedBlock != null ? ScriptValue.of(targetedBlock) : ScriptValue.NULL;
         }
 
       case "player_get_targeted_entity":
         {
           args.expectArgs("max_distance", "nbt");
-          double maxDistance = args.getDouble(0);
-          boolean includeNbt = args.getBoolean(1);
-          return DebugRenderer.getTargetedEntity(player, (int) maxDistance)
-              .map(e -> new EntityExporter(entityPositionInterpolation(), includeNbt).export(e))
-              .map(e -> ScriptValue.of(e))
-              .orElse(ScriptValue.NULL);
+          var targetedEntity = playerGetTargetedEntity(args.getDouble(0), args.getBoolean(1));
+          return targetedEntity != null ? ScriptValue.of(targetedEntity) : ScriptValue.NULL;
         }
 
       case "player_health":
-        return ScriptValue.of(player.getHealth());
+        return ScriptValue.of(playerHealth());
 
       case "player":
-        {
-          args.expectArgs("nbt");
-          boolean includeNbt = args.getBoolean(0);
-          return ScriptValue.of(
-              new EntityExporter(entityPositionInterpolation(), includeNbt).export(player));
-        }
+        args.expectArgs("nbt");
+        return ScriptValue.of(player(args.getBoolean(0)));
 
       case "players":
         {
@@ -2845,33 +3401,20 @@ public class Minescript {
               "max_distance",
               "sort",
               "limit");
-          boolean includeNbt = args.getBoolean(0);
-          Optional<String> uuid = args.getOptionalString(1);
-          Optional<String> name = args.getOptionalString(2);
-          Optional<String> type = Optional.empty();
-          Optional<List<Double>> position = args.getOptionalDoubleListWithSize(3, 3);
-          Optional<List<Double>> offset = args.getOptionalDoubleListWithSize(4, 3);
-          OptionalDouble minDistance = args.getOptionalDouble(5);
-          OptionalDouble maxDistance = args.getOptionalDouble(6);
-          Optional<EntitySelection.SortType> sort =
-              args.getOptionalString(7)
-                  .map(String::toUpperCase)
-                  .map(EntitySelection.SortType::valueOf);
-          OptionalInt limit = args.getOptionalStrictInt(8);
+          var minDistance = args.getOptionalDouble(5);
+          var maxDistance = args.getOptionalDouble(6);
+          var limit = args.getOptionalStrictInt(8);
           return ScriptValue.of(
-              new EntityExporter(entityPositionInterpolation(), includeNbt)
-                  .export(
-                      new EntitySelection(
-                              uuid,
-                              name,
-                              type,
-                              position,
-                              offset,
-                              minDistance,
-                              maxDistance,
-                              sort,
-                              limit)
-                          .selectFrom(world.players())));
+              players(
+                  args.getBoolean(0),
+                  args.getOptionalString(1).orElse(null),
+                  args.getOptionalString(2).orElse(null),
+                  args.getOptionalDoubleListWithSize(3, 3).orElse(null),
+                  args.getOptionalDoubleListWithSize(4, 3).orElse(null),
+                  minDistance.isPresent() ? minDistance.getAsDouble() : null,
+                  maxDistance.isPresent() ? maxDistance.getAsDouble() : null,
+                  args.getOptionalString(7).orElse(null),
+                  limit.isPresent() ? limit.getAsInt() : null));
         }
 
       case "entities":
@@ -2887,274 +3430,96 @@ public class Minescript {
               "max_distance",
               "sort",
               "limit");
-          boolean includeNbt = args.getBoolean(0);
-          Optional<String> uuid = args.getOptionalString(1);
-          Optional<String> name = args.getOptionalString(2);
-          Optional<String> type = args.getOptionalString(3);
-          Optional<List<Double>> position = args.getOptionalDoubleListWithSize(4, 3);
-          Optional<List<Double>> offset = args.getOptionalDoubleListWithSize(5, 3);
-          OptionalDouble minDistance = args.getOptionalDouble(6);
-          OptionalDouble maxDistance = args.getOptionalDouble(7);
-          Optional<EntitySelection.SortType> sort =
-              args.getOptionalString(8)
-                  .map(String::toUpperCase)
-                  .map(EntitySelection.SortType::valueOf);
-          OptionalInt limit = args.getOptionalStrictInt(9);
+          var minDistance = args.getOptionalDouble(6);
+          var maxDistance = args.getOptionalDouble(7);
+          var limit = args.getOptionalStrictInt(9);
           return ScriptValue.of(
-              new EntityExporter(entityPositionInterpolation(), includeNbt)
-                  .export(
-                      new EntitySelection(
-                              uuid,
-                              name,
-                              type,
-                              position,
-                              offset,
-                              minDistance,
-                              maxDistance,
-                              sort,
-                              limit)
-                          .selectFrom(world.entitiesForRendering())));
+              entities(
+                  args.getBoolean(0),
+                  args.getOptionalString(1).orElse(null),
+                  args.getOptionalString(2).orElse(null),
+                  args.getOptionalString(3).orElse(null),
+                  args.getOptionalDoubleListWithSize(4, 3).orElse(null),
+                  args.getOptionalDoubleListWithSize(5, 3).orElse(null),
+                  minDistance.isPresent() ? minDistance.getAsDouble() : null,
+                  maxDistance.isPresent() ? maxDistance.getAsDouble() : null,
+                  args.getOptionalString(8).orElse(null),
+                  limit.isPresent() ? limit.getAsInt() : null));
         }
 
       case "version_info":
-        {
-          args.expectSize(0);
-
-          var result = new VersionInfo();
-          result.minecraft = SharedConstants.getCurrentVersion().name();
-          result.minescript = Minescript.version;
-          result.mod_loader = platform.modLoaderName();
-          result.launcher = minecraft.getLaunchedVersion();
-          result.os_name = System.getProperty("os.name");
-          result.os_version = System.getProperty("os.version");
-          result.minecraft_class_name = Minecraft.class.getName();
-          result.pyjinn = Script.versionInfo().toString();
-          return ScriptValue.of(result);
-        }
+        args.expectSize(0);
+        return ScriptValue.of(versionInfo());
 
       case "world_info":
-        {
-          args.expectSize(0);
-          var levelProperties = world.getLevelData();
-          var difficulty = levelProperties.getDifficulty();
-          var serverData = minecraft.getCurrentServer();
-          var serverAddress = serverData == null ? "localhost" : serverData.ip;
-
-          var result = new WorldInfo();
-          result.game_ticks = levelProperties.getGameTime();
-          result.raining = world.isRaining();
-          result.thundering = world.isThundering();
-          world
-              .registryAccess()
-              .get(Timelines.OVERWORLD_DAY)
-              .ifPresent(
-                  timeline -> {
-                    result.day_ticks =
-                        ((Timeline) timeline.value()).getCurrentTicks(world.clockManager());
-                  });
-
-          var spawnPos = levelProperties.getRespawnData().globalPos().pos();
-          result.spawn[0] = spawnPos.getX();
-          result.spawn[1] = spawnPos.getY();
-          result.spawn[2] = spawnPos.getZ();
-
-          result.hardcore = levelProperties.isHardcore();
-          result.difficulty = difficulty.getSerializedName();
-          result.name = getWorldName();
-          result.address = serverAddress;
-          var dimensionKey = world.dimension().toString();
-          result.dimension =
-              dimensionKey.substring(dimensionKey.lastIndexOf('/') + 2, dimensionKey.length() - 1);
-          return ScriptValue.of(result);
-        }
+        args.expectSize(0);
+        return ScriptValue.of(worldInfo());
 
       case "get_scoreboard":
         {
           args.expectSize(0);
-          var scoreboard = world.getScoreboard();
-          var objective = scoreboard.getDisplayObjective(net.minecraft.world.scores.DisplaySlot.SIDEBAR);
-          if (objective == null) {
-            return ScriptValue.NULL;
-          }
-          var playerScores = scoreboard.listPlayerScores(objective);
-          var entries = new ArrayList<ScoreboardEntry>();
-          for (var playerScore : playerScores) {
-            String owner = playerScore.owner();
-            int score = playerScore.value();
-            // Get the display text by checking if the owner belongs to a team
-            // Servers often use teams to set the visible text via prefix/suffix
-            var team = scoreboard.getPlayersTeam(owner);
-            String displayText;
-            if (team != null) {
-              // Team exists - get prefix + suffix which contains the visible text
-              var prefix = team.getPlayerPrefix();
-              var suffix = team.getPlayerSuffix();
-              String prefixStr = prefix != null ? prefix.getString() : "";
-              String suffixStr = suffix != null ? suffix.getString() : "";
-              displayText = prefixStr + suffixStr;
-              // If still empty, fall back to owner name
-              if (displayText.isEmpty()) {
-                var ownerName = playerScore.ownerName();
-                displayText = ownerName != null ? ownerName.getString() : owner;
-              }
-            } else {
-              // No team - use ownerName if available, otherwise owner
-              var ownerName = playerScore.ownerName();
-              displayText = ownerName != null ? ownerName.getString() : owner;
-            }
-            entries.add(new ScoreboardEntry(owner, score, displayText));
-          }
-          Collections.sort(entries, (a, b) -> Integer.compare(b.score, a.score));
-          var result = new ScoreboardData(
-              objective.getName(),
-              objective.getDisplayName().getString(),
-              entries.toArray(ScoreboardEntry[]::new));
-          return ScriptValue.of(result);
+          var scoreboard = getScoreboard();
+          return scoreboard != null ? ScriptValue.of(scoreboard) : ScriptValue.NULL;
         }
 
       case "screenshot":
-        {
-          args.expectArgs("filename");
-          String filename = args.get(0) == null ? null : args.getString(0);
-
-          if (filename != null) {
-            if (filename.contains(File.separator)) {
-              throw new IllegalArgumentException(
-                  String.format(
-                      "`screenshot` does not support filenames with `%s` character.",
-                      File.separator));
-            }
-            int length = filename.length();
-            if (length > 4 && !filename.substring(length - 4).toLowerCase().equals(".png")) {
-              filename += ".png";
-            }
-          }
-
-          Screenshot.grab(
-              minecraft.gameDirectory,
-              filename,
-              minecraft.gameRenderer.mainRenderTarget(),
-              /* downScale= */ 1,
-              message -> job.log(message.getString()));
-          return ScriptValue.TRUE;
-        }
+        args.expectArgs("filename");
+        return ScriptValue.of(screenshot(job, args.get(0) == null ? null : args.getString(0)));
 
       case "screen_name":
-        if (!args.isEmpty()) {
-          throw new IllegalArgumentException("Expected no params but got: " + args.toString());
+        {
+          if (!args.isEmpty()) {
+            throw new IllegalArgumentException("Expected no params but got: " + args.toString());
+          }
+          String name = screenName();
+          return name != null ? ScriptValue.of(name) : ScriptValue.NULL;
         }
-        return getScreenName().map(ScriptValue::of).orElse(ScriptValue.NULL);
 
       case "container_get_items": // List of Items in Chest
         {
           if (!args.isEmpty()) {
             throw new IllegalArgumentException("Expected no params but got: " + args.toString());
           }
-          Screen screen = minecraft.gui.screen();
-          if (screen instanceof AbstractContainerScreen<?> handledScreen) {
-            AbstractContainerMenu screenHandler = handledScreen.getMenu();
-            Slot[] slots = screenHandler.slots.toArray(new Slot[0]);
-            var result = new ArrayList<ItemStackData>();
-            for (Slot slot : slots) {
-              ItemStack itemStack = slot.getItem();
-              if (itemStack.isEmpty()) {
-                continue;
-              }
-              result.add(
-                  ItemStackData.of(
-                      itemStack, OptionalInt.of(slot.index), false, world.registryAccess()));
-            }
-            return ScriptValue.of(result.toArray(ItemStackData[]::new));
-          } else {
-            return ScriptValue.NULL;
-          }
+          var items = containerGetItems();
+          return items != null ? ScriptValue.of(items) : ScriptValue.NULL;
         }
 
       case "player_look_at": // Look at x, y, z
-        {
-          args.expectSize(3);
-          double x = args.getDouble(0);
-          double y = args.getDouble(1);
-          double z = args.getDouble(2);
-          player.lookAt(EntityAnchorArgument.Anchor.EYES, new Vec3(x, y, z));
-          return ScriptValue.TRUE;
-        }
+        args.expectSize(3);
+        return ScriptValue.of(
+            playerLookAt(args.getDouble(0), args.getDouble(1), args.getDouble(2)));
 
       case "show_chat_screen":
         {
           args.expectSize(2);
           boolean show = args.getBoolean(0);
-          var screen = minecraft.gui.screen();
-          final ScriptValue result;
-          if (show) {
-            if (screen == null) {
-              minecraft.gui.setScreen(new ChatScreen("", /* isDraft= */ false));
-            }
-            var prompt = args.get(1);
-            if (prompt != null && checkChatScreenInput()) {
-              chatEditBox.setValue(prompt.toString());
-            }
-            result = ScriptValue.TRUE;
-          } else {
-            if (screen != null && screen instanceof ChatScreen) {
-              screen.onClose();
-              result = ScriptValue.TRUE;
-            } else {
-              result = ScriptValue.FALSE;
-            }
-          }
-          return result;
+          var promptObj = args.get(1);
+          String prompt = promptObj == null ? null : promptObj.toString();
+          return showChatScreen(show, prompt) ? ScriptValue.TRUE : ScriptValue.FALSE;
         }
 
       case "job_info":
-        {
-          args.expectSize(0);
-          var result = new ArrayList<JobInfo>();
-          jobs.getMap().entrySet().stream()
-              .sorted(Map.Entry.comparingByKey())
-              .map(Map.Entry::getValue)
-              .forEach(
-                  j -> {
-                    Path path = j.boundCommand().scriptPath();
-                    result.add(
-                        new JobInfo(
-                            j.jobId(),
-                            j.boundCommand().command(),
-                            path == null ? null : path.toString(),
-                            j.state().name(),
-                            j.parentJobId().orElse(null),
-                            j == job));
-                  });
-          return ScriptValue.ofNullables(result.toArray(JobInfo[]::new));
-        }
+        args.expectSize(0);
+        return ScriptValue.ofNullables(jobInfo(job));
 
       case "append_chat_history":
         args.expectSize(1);
-        minecraft.gui.hud.getChat().addRecentChat(args.getString(0));
+        appendChatHistory(args.getString(0));
         return ScriptValue.NULL;
 
       case "chat_input":
-        {
-          args.expectSize(0);
-          return ScriptValue.of(
-              new Object[] {chatEditBox.getValue(), chatEditBox.getCursorPosition()});
-        }
+        args.expectSize(0);
+        return ScriptValue.of(chatInput());
 
       case "set_chat_input":
         {
           args.expectSize(3);
-          args.getOptionalString(0).ifPresent(chatEditBox::setValue);
-          args.getOptionalStrictInt(1).ifPresent(chatEditBox::setCursorPosition);
-          args.getOptionalStrictInt(2)
-              .ifPresent(
-                  i -> {
-                    // If the high byte (alpha) is zero, promote to 0xFF so it's fully opaque
-                    // instead of fully invsible.
-                    if ((i & 0xFF000000) == 0) {
-                      i |= 0xFF000000;
-                    }
-                    chatEditBox.setTextColor(i);
-                  });
+          var position = args.getOptionalStrictInt(1);
+          var color = args.getOptionalStrictInt(2);
+          setChatInput(
+              args.getOptionalString(0).orElse(null),
+              position.isPresent() ? position.getAsInt() : null,
+              color.isPresent() ? color.getAsInt() : null);
           return ScriptValue.NULL;
         }
     }
@@ -3185,8 +3550,7 @@ public class Minescript {
       case "echo_json":
         {
           args.expectArgs("json_text");
-          var message = args.getString(0);
-          processJsonFormattedText(message);
+          echoJson(args.getString(0));
           return true;
         }
 
@@ -3207,7 +3571,7 @@ public class Minescript {
                         .toArray(String[]::new));
           }
 
-          processPlainText(message);
+          echo(message);
           return true;
         }
 
@@ -3228,7 +3592,7 @@ public class Minescript {
                         .toArray(String[]::new));
           }
 
-          processChatMessage(message);
+          chat(message);
           return true;
         }
 
@@ -3249,7 +3613,7 @@ public class Minescript {
                         .toArray(String[]::new));
           }
 
-          LOGGER.info(message);
+          log(message);
           return true;
         }
     }
@@ -4146,13 +4510,11 @@ public class Minescript {
           }
         } else if (clazz == double.class) {
           for (int i = 0; i < arraySize; ++i) {
-            Array.setDouble(
-                specificArray, i, (Double) objects.getById(args.getStrictLong(i + 1)));
+            Array.setDouble(specificArray, i, (Double) objects.getById(args.getStrictLong(i + 1)));
           }
         } else if (clazz == char.class) {
           for (int i = 0; i < arraySize; ++i) {
-            Array.setChar(
-                specificArray, i, (Character) objects.getById(args.getStrictLong(i + 1)));
+            Array.setChar(specificArray, i, (Character) objects.getById(args.getStrictLong(i + 1)));
           }
         } else if (clazz == short.class) {
           for (int i = 0; i < arraySize; ++i) {
@@ -4218,9 +4580,9 @@ public class Minescript {
   }
 
   /**
-   * Unboxes a Java object handle if it holds {@code null}, {@link Boolean}, {@link Integer},
-   * {@link Float}, {@link Double}, or {@link String}, without invoking {@code toString()} or
-   * reflection on arbitrary objects.
+   * Unboxes a Java object handle if it holds {@code null}, {@link Boolean}, {@link Integer}, {@link
+   * Float}, {@link Double}, or {@link String}, without invoking {@code toString()} or reflection on
+   * arbitrary objects.
    */
   static JsonElement javaUnbox(ResourceTracker<Object> objects, ScriptFunctionCall.ArgList args) {
     if (args.size() < 1 || args.size() > 2) {

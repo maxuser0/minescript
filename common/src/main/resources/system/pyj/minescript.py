@@ -41,6 +41,10 @@ if "Pyjinn" not in sys.version:
     """Pyjinn built-in function."""
     raise NotImplementedError("JavaString is implemented in Java for Pyjinn scripts")
 
+  def JavaInt(value):
+    """Pyjinn built-in function."""
+    raise NotImplementedError("JavaInt is implemented in Java for Pyjinn scripts")
+
 
 _System = JavaClass("java.lang.System")
 Minescript = JavaClass("net.minescript.common.Minescript")
@@ -49,10 +53,6 @@ BlockPacker = JavaClass("net.minescript.common.pyjinn.BlockPacker")
 Script = JavaClass("org.pyjinn.interpreter.Script")
 _Coroutine = JavaClass("org.pyjinn.interpreter.Coroutine")
 _RuntimeException = JavaClass("java.lang.RuntimeException")
-
-
-def __mcall__(name: str, args):
-  return Minescript.call(__script__.vars["job"], 0, name, JavaList(args))
 
 
 def execute(command: str):
@@ -81,7 +81,7 @@ def echo(*messages):
 
   Since: v2.0
   """
-  return __mcall__("echo", [" ".join([str(m) for m in messages])])
+  Minescript.echo(" ".join([str(m) for m in messages]))
 
 
 def echo_json(json_text):
@@ -95,7 +95,7 @@ def echo_json(json_text):
 
   Since: v4.0
   """
-  return __mcall__("echo_json", [json_text])
+  Minescript.echoJson(json_text)
 
 
 def chat(*messages):
@@ -111,7 +111,7 @@ def chat(*messages):
 
   Since: v2.0
   """
-  return __mcall__("chat", [" ".join([str(m) for m in messages])])
+  Minescript.chat(" ".join([str(m) for m in messages]))
 
 
 def log(*messages):
@@ -122,7 +122,7 @@ def log(*messages):
 
   Since: v3.0
   """
-  return __mcall__("log", [" ".join([str(m) for m in messages])])
+  Minescript.log(" ".join([str(m) for m in messages]))
 
 
 def screenshot(filename: str=None):
@@ -134,7 +134,7 @@ def screenshot(filename: str=None):
 
   Since: v2.1
   """
-  return __mcall__("screenshot", [filename])
+  return Minescript.screenshot(__script__.vars["job"], filename)
 
 
 def job_info() -> List[JobInfo]:
@@ -145,7 +145,7 @@ def job_info() -> List[JobInfo]:
 
   Since: v4.0
   """
-  return __mcall__("job_info", [])
+  return Minescript.jobInfo(__script__.vars["job"])
 
 
 def player_name() -> str:
@@ -153,7 +153,7 @@ def player_name() -> str:
 
   Since: v2.1
   """
-  return __mcall__("player_name", [])
+  return Minescript.playerName()
 
 
 def player_position() -> List[float]:
@@ -165,7 +165,7 @@ def player_position() -> List[float]:
   Update in v4.0:
     Removed `done_callback` arg. Use `player_position().as_async()` for async execution.
   """
-  return __mcall__("player_position", [])
+  return Minescript.playerPosition()
 
 
 def player_hand_items() -> HandItems:
@@ -181,7 +181,7 @@ def player_hand_items() -> HandItems:
 
   Since: v2.0
   """
-  return __mcall__("player_hand_items", [])
+  return Minescript.playerHandItems()
 
 
 def player_inventory() -> List[ItemStack]:
@@ -203,7 +203,7 @@ def player_inventory() -> List[ItemStack]:
 
   Since: v2.0
   """
-  return __mcall__("player_inventory", [])
+  return Minescript.playerInventory()
 
 
 def player_inventory_slot_to_hotbar(slot: int) -> int:
@@ -221,7 +221,7 @@ def player_inventory_slot_to_hotbar(slot: int) -> int:
 
   Since: v3.0
   """
-  return __mcall__("player_inventory_slot_to_hotbar", [slot])
+  return Minescript.playerInventorySlotToHotbar(slot)
 
 
 def player_inventory_select_slot(slot: int) -> int:
@@ -238,7 +238,7 @@ def player_inventory_select_slot(slot: int) -> int:
 
   Since: v3.0
   """
-  return __mcall__("player_inventory_select_slot", [slot])
+  return Minescript.playerInventorySelectSlot(slot)
 
 
 def press_key_bind(key_mapping_name: str, pressed: bool):
@@ -259,7 +259,7 @@ def press_key_bind(key_mapping_name: str, pressed: bool):
 
   Since: v4.0
   """
-  return set_timeout(lambda: __mcall__("press_key_bind", [key_mapping_name, pressed]), 0)
+  return set_timeout(lambda: Minescript.pressKeyBind(key_mapping_name, pressed), 0)
 
 
 def player_press_forward(pressed: bool):
@@ -270,7 +270,7 @@ def player_press_forward(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_forward", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressForward(pressed), 0)
 
 
 def player_press_backward(pressed: bool):
@@ -281,7 +281,7 @@ def player_press_backward(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_backward", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressBackward(pressed), 0)
 
 
 def player_press_left(pressed: bool):
@@ -292,7 +292,7 @@ def player_press_left(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_left", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressLeft(pressed), 0)
 
 
 def player_press_right(pressed: bool):
@@ -303,7 +303,7 @@ def player_press_right(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_right", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressRight(pressed), 0)
 
 
 def player_press_jump(pressed: bool):
@@ -314,7 +314,7 @@ def player_press_jump(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_jump", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressJump(pressed), 0)
 
 
 def player_press_sprint(pressed: bool):
@@ -325,7 +325,7 @@ def player_press_sprint(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_sprint", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressSprint(pressed), 0)
 
 
 def player_press_sneak(pressed: bool):
@@ -336,7 +336,7 @@ def player_press_sneak(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_sneak", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressSneak(pressed), 0)
 
 
 def player_press_pick_item(pressed: bool):
@@ -347,7 +347,7 @@ def player_press_pick_item(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_pick_item", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressPickItem(pressed), 0)
 
 
 def player_press_use(pressed: bool):
@@ -358,7 +358,7 @@ def player_press_use(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_use", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressUse(pressed), 0)
 
 
 def player_press_attack(pressed: bool):
@@ -369,7 +369,7 @@ def player_press_attack(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_attack", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressAttack(pressed), 0)
 
 
 def player_press_swap_hands(pressed: bool):
@@ -380,7 +380,7 @@ def player_press_swap_hands(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_swap_hands", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressSwapHands(pressed), 0)
 
 
 def player_press_drop(pressed: bool):
@@ -391,7 +391,7 @@ def player_press_drop(pressed: bool):
 
   Since: v2.1
   """
-  return set_timeout(lambda: __mcall__("player_press_drop", [pressed]), 0)
+  return set_timeout(lambda: Minescript.playerPressDrop(pressed), 0)
 
 
 def player_orientation() -> List[float]:
@@ -402,7 +402,7 @@ def player_orientation() -> List[float]:
 
   Since: v2.1
   """
-  return __mcall__("player_orientation", [])
+  return Minescript.playerOrientation()
 
 
 def player_set_orientation(yaw: float, pitch: float) -> bool:
@@ -417,7 +417,7 @@ def player_set_orientation(yaw: float, pitch: float) -> bool:
 
   Since: v2.1
   """
-  return __mcall__("player_set_orientation", [yaw, pitch])
+  return Minescript.playerSetOrientation(yaw, pitch)
 
 
 def player_get_targeted_block(max_distance: float = 20) -> Union[TargetedBlock, None]:
@@ -434,7 +434,7 @@ def player_get_targeted_block(max_distance: float = 20) -> Union[TargetedBlock, 
 
   Since: v3.0
   """
-  return __mcall__("player_get_targeted_block", [max_distance])
+  return Minescript.playerGetTargetedBlock(max_distance)
 
 
 def player_get_targeted_entity(max_distance: float = 20, nbt: bool = False) -> Union[EntityData, None]:
@@ -450,7 +450,7 @@ def player_get_targeted_entity(max_distance: float = 20, nbt: bool = False) -> U
 
   Since: v4.0
   """
-  return __mcall__("player_get_targeted_entity", [max_distance, nbt])
+  return Minescript.playerGetTargetedEntity(max_distance, nbt)
 
 
 def player_health() -> float:
@@ -458,7 +458,7 @@ def player_health() -> float:
 
   Since: v3.1
   """
-  return __mcall__("player_health", [])
+  return Minescript.playerHealth()
 
 
 def player(nbt: bool = False) -> EntityData:
@@ -473,7 +473,7 @@ def player(nbt: bool = False) -> EntityData:
 
   Since: v4.0
   """
-  return __mcall__("player", [nbt])
+  return Minescript.player(nbt)
 
 get_player = player  # Alias for scripts with `player` variables.
 
@@ -511,9 +511,8 @@ def players(
 
   Since: v2.1
   """
-  return __mcall__(
-      "players",
-      [nbt, uuid, name, position, offset, min_distance, max_distance, sort, limit])
+  return Minescript.players(
+      nbt, uuid, name, position, offset, min_distance, max_distance, sort, limit)
 
 get_players = players  # Alias for scripts with `players` variables.
 
@@ -552,9 +551,8 @@ def entities(
 
   Since: v2.1
   """
-  return __mcall__(
-      "entities",
-      [nbt, uuid, name, type, position, offset, min_distance, max_distance, sort, limit])
+  return Minescript.entities(
+      nbt, uuid, name, type, position, offset, min_distance, max_distance, sort, limit)
 
 get_entities = entities  # Alias for scripts with `entities` variables.
 
@@ -570,7 +568,7 @@ def version_info() -> VersionInfo:
 
   Since: v4.0
   """
-  return __mcall__("version_info", [])
+  return Minescript.versionInfo()
 
 
 def world_info() -> WorldInfo:
@@ -590,7 +588,7 @@ def world_info() -> WorldInfo:
 
   Since: v4.0
   """
-  return __mcall__("world_info", [])
+  return Minescript.worldInfo()
 
 
 def get_scoreboard() -> ScoreboardData:
@@ -602,7 +600,7 @@ def get_scoreboard() -> ScoreboardData:
 
   Since: v5.0
   """
-  return __mcall__("get_scoreboard", [])
+  return Minescript.getScoreboard()
 
 
 def getblock(x: int, y: int, z: int) -> str:
@@ -616,7 +614,7 @@ def getblock(x: int, y: int, z: int) -> str:
   Returns:
     block type at (x, y, z) as a string
   """
-  return __mcall__("getblock", [x, y, z])
+  return Minescript.getBlock(JavaInt(x), JavaInt(y), JavaInt(z))
 
 get_block = getblock  # alias
 
@@ -637,7 +635,7 @@ def getblocklist(positions: List[List[int]]) -> List[str]:
 
   Since: v2.1
   """
-  return __mcall__("getblocklist", [positions])
+  return Minescript.getBlockList(positions)
 
 get_block_list = getblocklist  # alias
 
@@ -702,7 +700,7 @@ def get_block_region(pos1: BlockPos, pos2: BlockPos, safety_limit: bool = True) 
 
   Since: v5.0
   """
-  region = __mcall__("get_block_region", [pos1, pos2, safety_limit])
+  region = Minescript.getBlockRegion(pos1, pos2, safety_limit)
   return BlockRegion(region.min_pos, region.max_pos, region.blocks)
 
 
@@ -714,7 +712,7 @@ def screen_name() -> Union[str, None]:
 
   Since: v3.2
   """
-  return __mcall__("screen_name", [])
+  return Minescript.screenName()
 
 
 def show_chat_screen(show: bool, prompt: str = None) -> bool:
@@ -729,7 +727,7 @@ def show_chat_screen(show: bool, prompt: str = None) -> bool:
 
   Since: v4.0
   """
-  return __mcall__("show_chat_screen", [show, prompt])
+  return Minescript.showChatScreen(show, prompt)
 
 
 def append_chat_history(message: str):
@@ -737,7 +735,7 @@ def append_chat_history(message: str):
 
   Since: v4.0
   """
-  return __mcall__("append_chat_history", [message])
+  Minescript.appendChatHistory(message)
 
 
 def chat_input() -> List[Union[str, int]]:
@@ -748,7 +746,7 @@ def chat_input() -> List[Union[str, int]]:
 
   Since: v4.0
   """
-  return __mcall__("chat_input", [])
+  return Minescript.chatInput()
 
 
 def set_chat_input(text: str = None, position: int = None, color: int = None):
@@ -761,7 +759,7 @@ def set_chat_input(text: str = None, position: int = None, color: int = None):
 
   Since: v4.0
   """
-  return __mcall__("set_chat_input", [text, position, color])
+  Minescript.setChatInput(text, position, color)
 
 
 def container_get_items() -> List[ItemStack]:
@@ -772,7 +770,7 @@ def container_get_items() -> List[ItemStack]:
 
   Since: v4.0
   """
-  return __mcall__("container_get_items", [])
+  return Minescript.containerGetItems()
 
 
 def player_look_at(x: float, y: float, z: float):
@@ -785,7 +783,7 @@ def player_look_at(x: float, y: float, z: float):
 
   Since: v4.0
   """
-  return __mcall__("player_look_at", [x, y, z])
+  return Minescript.playerLookAt(x, y, z)
 
 
 def set_interval(callback: Callable[[], None], timer_millis: int, *args, **kwargs) -> int:

@@ -69,8 +69,7 @@ public class JavaAccessConfigTest {
         """);
 
     var config =
-        new Config(
-            tempDir.toString(), "config.txt", ImmutableList.of(), ImmutableSet.of());
+        new Config(tempDir.toString(), "config.txt", ImmutableList.of(), ImmutableSet.of());
     config.load();
 
     // Read-only inspection works per policy and per binding.
@@ -98,7 +97,9 @@ public class JavaAccessConfigTest {
         config.javaAccessConfig().resolve(tempDir.resolve("hud_overlay.pyj"), "hud_overlay.pyj");
     assertNotNull(hudResolved.rules());
     assertTrue(
-        hudResolved.rules().isAllowed(new AccessRequest(AccessKind.CLASS, "java.lang.Math", null, null)));
+        hudResolved
+            .rules()
+            .isAllowed(new AccessRequest(AccessKind.CLASS, "java.lang.Math", null, null)));
     assertTrue(
         hudResolved
             .rules()
@@ -124,12 +125,10 @@ public class JavaAccessConfigTest {
         new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.util.List")));
     accessConfig.addPolicy(
         "exact1",
-        new JavaAccessConfig.PolicyConfig(
-            null, List.of("deny all", "allow java.lang.String")));
+        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.lang.String")));
     accessConfig.addPolicy(
         "exact2",
-        new JavaAccessConfig.PolicyConfig(
-            null, List.of("deny all", "allow java.lang.Integer")));
+        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.lang.Integer")));
 
     // Register exact BEFORE glob and catch-all to verify most-specific-wins beats file order.
     accessConfig.addBinding("sub/deep/foo", "exact1");
@@ -139,7 +138,8 @@ public class JavaAccessConfigTest {
     accessConfig.addBinding("*", "catchall");
 
     // Exact match wins over glob and *, and later exact binding wins tie.
-    var exactResolved = accessConfig.resolve(tempDir.resolve("sub/deep/foo.pyj"), "sub/deep/foo.pyj");
+    var exactResolved =
+        accessConfig.resolve(tempDir.resolve("sub/deep/foo.pyj"), "sub/deep/foo.pyj");
     assertEquals("exact2", exactResolved.policyLabel());
 
     // More-specific glob (sub/deep/*.pyj) wins over broader glob (sub/**).
@@ -171,7 +171,8 @@ public class JavaAccessConfigTest {
   }
 
   @Test
-  public void commaSeparatedCompositionUsesLastMatchWinsForDirectivesAndAudit(@TempDir Path tempDir) {
+  public void commaSeparatedCompositionUsesLastMatchWinsForDirectivesAndAudit(
+      @TempDir Path tempDir) {
     var accessConfig = new JavaAccessConfig(tempDir);
     accessConfig.addPolicy(
         "base",
@@ -200,7 +201,8 @@ public class JavaAccessConfigTest {
     assertEquals(JavaAccessDeniedHandler.Action.THROW_INTO_SCRIPT, a.rules().onDeniedAction());
     assertTrue(
         a.rules()
-            .isAllowed(new AccessRequest(AccessKind.METHOD, "java.lang.Math", "random", Math.class)));
+            .isAllowed(
+                new AccessRequest(AccessKind.METHOD, "java.lang.Math", "random", Math.class)));
 
     var b = accessConfig.resolve(tempDir.resolve("b.pyj"), "b.pyj");
     assertFalse(b.audit());
@@ -243,8 +245,7 @@ public class JavaAccessConfigTest {
     accessConfig.addPolicy(
         "strict",
         new JavaAccessConfig.PolicyConfig(
-            /* audit= */ false,
-            List.of("deny all", "allow java.lang.Math::abs")));
+            /* audit= */ false, List.of("deny all", "allow java.lang.Math::abs")));
     accessConfig.addBinding("audited.pyj", "audit:strict");
 
     var queue = new SystemMessageQueue();
@@ -355,12 +356,13 @@ public class JavaAccessConfigTest {
             Exception.class, () -> runPyjinn(softPolicy, "JavaClass('java.lang.Runtime')"));
     assertTrue(ScriptExceptionHandler.containsJavaAccessDenied(uncaughtEx));
 
-    // Minescript.call() rejects "execute" so policies denying Minescript::execute cannot be bypassed.
-    assertThrows(
-        IllegalArgumentException.class,
-        () -> Minescript.call(null, 0, "execute", List.of("\\help")));
+    // Minescript.call() has been removed so policies control each Minescript::<method> directly.
+    assertTrue(
+        java.util.Arrays.stream(Minescript.class.getMethods())
+            .noneMatch(m -> m.getName().equals("call")),
+        "Minescript.call() should not be exposed");
 
-    // Minescript::execute can be denied independently while allowing Minescript::call.
+    // Minescript::execute can be denied independently while allowing other Minescript methods.
     accessConfig.addPolicy(
         "no_exec",
         new JavaAccessConfig.PolicyConfig(
@@ -368,11 +370,19 @@ public class JavaAccessConfigTest {
             List.of(
                 "deny all",
                 "let_script_catch_denials false",
-                "allow net.minescript.common.Minescript::call",
+                "allow net.minescript.common.Minescript::log",
                 "deny net.minescript.common.Minescript::execute")));
     accessConfig.addBinding("no_exec.pyj", "no_exec");
     var noExecPolicy =
         accessConfig.createPolicyForScript(tempDir.resolve("no_exec.pyj"), "no_exec.pyj", null);
+    assertDoesNotThrow(
+        () ->
+            runPyjinn(
+                noExecPolicy,
+                """
+                M = JavaClass('net.minescript.common.Minescript')
+                M.log('allowed log call')
+                """));
     assertThrows(
         JavaAccessDeniedException.class,
         () ->
@@ -448,7 +458,8 @@ public class JavaAccessConfigTest {
     assertFalse(config.javaAccessConfig().policies().containsKey("bad_type"));
     assertFalse(config.javaAccessConfig().policies().containsKey("bad_elem"));
 
-    // Single-string extends inherits base audit=true and rules, overrides let_script_catch_denials and Math::random.
+    // Single-string extends inherits base audit=true and rules, overrides let_script_catch_denials
+    // and Math::random.
     var single = config.javaAccessConfig().resolve(tempDir.resolve("single.pyj"), "single.pyj");
     assertFalse(single.failedClosed());
     assertTrue(single.audit());
@@ -531,7 +542,8 @@ public class JavaAccessConfigTest {
       var queue = new SystemMessageQueue();
       accessConfig.createPolicyForScript(tempDir.resolve(name), name, queue);
       Message errorMsg = queue.poll();
-      assertNotNull(errorMsg, "Expected fail-closed error message in SystemMessageQueue for " + name);
+      assertNotNull(
+          errorMsg, "Expected fail-closed error message in SystemMessageQueue for " + name);
       assertTrue(errorMsg.value().contains("failed closed"));
       assertTrue(errorMsg.value().contains("\"color\":\"red\""));
     }
