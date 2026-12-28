@@ -3417,6 +3417,10 @@ public class Minescript {
                   limit.isPresent() ? limit.getAsInt() : null));
         }
 
+      case "tablist":
+        args.expectSize(0);
+        return ScriptValue.of(TabListExporter.export(minecraft));
+
       case "entities":
         {
           args.expectArgs(
