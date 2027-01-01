@@ -30,6 +30,7 @@ import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.pyjinn.interpreter.Script;
 
 /** Manages Minescript configuration settings, loaded from `config.txt`. */
 public class Config {
@@ -38,9 +39,7 @@ public class Config {
   private static final Pattern DOUBLE_QUOTED_STRING_RE = Pattern.compile("\"(.*)\"");
   private static final Pattern CONFIG_AUTORUN_RE = Pattern.compile("autorun\\[(.*)\\]");
   private static final Pattern CONFIG_COMMAND_RE = Pattern.compile("command\\[(.*)\\]");
-  private static final Pattern CONFIG_JAVA_ACCESS_RE = Pattern.compile("java_access\\[(.*)\\]");
-  private static final Pattern CONFIG_JAVA_ACCESS_POLICY_RE =
-      Pattern.compile("java_access_policy\\[(.*)\\]");
+  private static final Pattern CONFIG_PERMISSIONS_RE = Pattern.compile("permissions\\[(.*)\\]");
   private static Gson GSON = new GsonBuilder().serializeNulls().create();
 
   private static final ImmutableList<String> VARIABLE_LIST =
@@ -76,9 +75,8 @@ public class Config {
   private final ImmutableList<String> builtinCommands;
   private final ImmutableSet<String> ignoreDirsForCompletions;
   private ScriptConfig scriptConfig;
-  private JavaAccessConfig javaAccessConfig;
+  private PermissionsConfig permissionsConfig;
   private final Map<String, String> commandsByExtension = new LinkedHashMap<>();
-  private final Map<String, String> javaAccessPolicies = new LinkedHashMap<>();
   private final List<String> loadErrors = new ArrayList<>();
 
   // Regex pattern for ignoring lines of output from stderr of Python scripts.
@@ -118,7 +116,7 @@ public class Config {
     this.file = new File(Paths.get(minescriptDirName, configFileName).toString());
     this.builtinCommands = builtinCommands;
     this.ignoreDirsForCompletions = ignoreDirsForCompletions;
-    this.javaAccessConfig = new JavaAccessConfig(this.absMinescriptDir);
+    this.permissionsConfig = new PermissionsConfig(this.absMinescriptDir);
   }
 
   /**
@@ -145,12 +143,11 @@ public class Config {
     hasLoadedConfig = true;
     lastConfigModifiedTime = modifiedTime;
     commandsByExtension.clear();
-    javaAccessPolicies.clear();
     loadErrors.clear();
     autorunCommands.clear();
     scriptConfig = new ScriptConfig(minescriptDirName, builtinCommands, ignoreDirsForCompletions);
-    javaAccessConfig =
-        new JavaAccessConfig(absMinescriptDir, scriptConfig::configuredFileExtensions);
+    permissionsConfig =
+        new PermissionsConfig(absMinescriptDir, scriptConfig::configuredFileExtensions);
 
     try (var reader = new BufferedReader(new FileReader(file.getPath()))) {
       String line;
@@ -229,7 +226,7 @@ public class Config {
         LOGGER.error(error);
         loadErrors.add(error);
       }
-      javaAccessConfig.validateBindings(
+      permissionsConfig.validate(
           error -> {
             String formatted = "config.txt: " + error;
             LOGGER.error(formatted);
@@ -252,9 +249,9 @@ public class Config {
     return scriptConfig;
   }
 
-  /** Returns the Java access policy configuration loaded from {@code config.txt}. */
-  public JavaAccessConfig javaAccessConfig() {
-    return javaAccessConfig;
+  /** Returns the unified script permissions configuration loaded from {@code config.txt}. */
+  public PermissionsConfig permissionsConfig() {
+    return permissionsConfig;
   }
 
   /**
@@ -358,6 +355,31 @@ public class Config {
   }
 
   /**
+   * Resolves the maximum number of Pyjinn VM instructions allowed per execution cycle for the
+   * given script, or {@link Script#UNLIMITED_INSTRUCTIONS} ({@code -1}) if unlimited.
+   *
+   * @param scriptPath on-disk path of the script, or {@code null} for virtual/embedded scripts.
+   * @param fallbackName script name used when {@code scriptPath} is {@code null}.
+   * @return The maximum number of Pyjinn VM instructions per cycle, or {@code -1} if unlimited.
+   */
+  public long maxPyjinnInstructionsPerCycle(Path scriptPath, String fallbackName) {
+    return permissionsConfig.resolveMaxPyjinnInstructionsPerCycle(scriptPath, fallbackName);
+  }
+
+  /**
+   * Resolves the maximum number of Pyjinn VM instructions allowed for top-level global statements
+   * for the given script, falling back to {@link #maxPyjinnInstructionsPerCycle} when not
+   * explicitly configured, or {@link Script#UNLIMITED_INSTRUCTIONS} ({@code -1}) if unlimited.
+   *
+   * @param scriptPath on-disk path of the script, or {@code null} for virtual/embedded scripts.
+   * @param fallbackName script name used when {@code scriptPath} is {@code null}.
+   * @return The maximum number of Pyjinn VM global instructions, or {@code -1} if unlimited.
+   */
+  public long maxPyjinnGlobalInstructions(Path scriptPath, String fallbackName) {
+    return permissionsConfig.resolveMaxPyjinnGlobalInstructions(scriptPath, fallbackName);
+  }
+
+  /**
    * Gets the deadline in microseconds for processing commands within a single cycle.
    *
    * @return The command cycle deadline in microseconds.
@@ -420,13 +442,8 @@ public class Config {
           String.join("\n", commands.stream().map(Message::value).collect(Collectors.toList())));
     }
 
-    for (var entry : javaAccessPolicies.entrySet()) {
-      consumer.accept(
-          String.format("java_access_policy[%s]", entry.getKey()), entry.getValue());
-    }
-    for (var binding : javaAccessConfig.bindings()) {
-      consumer.accept(
-          String.format("java_access[%s]", binding.rawPattern()), binding.rawSpec());
+    for (var entry : permissionsConfig.entries()) {
+      consumer.accept(String.format("permissions[%s]", entry.rawPattern()), entry.rawJson());
     }
   }
 
@@ -504,16 +521,10 @@ public class Config {
             String rawCommand = commandsByExtension.get(extension);
             return rawCommand == null ? "<null>" : rawCommand;
           }
-          var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
-          if (javaAccessPolicyMatch.matches()) {
-            String policyName = javaAccessPolicyMatch.group(1).trim();
-            String rawPolicy = javaAccessPolicies.get(policyName);
-            return rawPolicy == null ? "<null>" : rawPolicy;
-          }
-          var javaAccessMatch = CONFIG_JAVA_ACCESS_RE.matcher(name);
-          if (javaAccessMatch.matches()) {
-            String spec = javaAccessConfig.getBindingSpec(javaAccessMatch.group(1));
-            return spec == null ? "<null>" : spec;
+          var permissionsMatch = CONFIG_PERMISSIONS_RE.matcher(name);
+          if (permissionsMatch.matches()) {
+            String rawJson = permissionsConfig.getEntryJson(permissionsMatch.group(1));
+            return rawJson == null ? "<null>" : rawJson;
           }
           throw new IllegalArgumentException(
               String.format("Unrecognized config var: \"%s\"", name));
@@ -770,36 +781,18 @@ public class Config {
             }
             break;
           }
-          var javaAccessPolicyMatch = CONFIG_JAVA_ACCESS_POLICY_RE.matcher(name);
-          if (javaAccessPolicyMatch.matches()) {
+          var permissionsMatch = CONFIG_PERMISSIONS_RE.matcher(name);
+          if (permissionsMatch.matches()) {
             if (!fromConfigFile) {
               reportError(out, "Config var '{}' can only be set in config.txt", name);
               break;
             }
-            String policyName = javaAccessPolicyMatch.group(1).trim();
+            String pattern = permissionsMatch.group(1);
             try {
-              var policyConfig = GSON.fromJson(value, JavaAccessConfig.PolicyConfig.class);
-              javaAccessConfig.addPolicy(policyName, policyConfig);
-              javaAccessPolicies.put(policyName, value);
-              reportInfo(out, "Configured java_access_policy[{}]", policyName);
+              permissionsConfig.addEntry(pattern, value);
+              reportInfo(out, "Configured permissions[{}]", pattern);
             } catch (Exception e) {
-              reportError(
-                  out, "Failed to configure java_access_policy[{}]: {}", policyName, e.toString());
-            }
-            break;
-          }
-          var javaAccessMatch = CONFIG_JAVA_ACCESS_RE.matcher(name);
-          if (javaAccessMatch.matches()) {
-            if (!fromConfigFile) {
-              reportError(out, "Config var '{}' can only be set in config.txt", name);
-              break;
-            }
-            String pattern = javaAccessMatch.group(1);
-            try {
-              javaAccessConfig.addBinding(pattern, value);
-              reportInfo(out, "Configured java_access[{}] = \"{}\"", pattern, value);
-            } catch (Exception e) {
-              reportError(out, "Failed to configure java_access[{}]: {}", pattern, e.toString());
+              reportError(out, "Failed to configure permissions[{}]: {}", pattern, e.toString());
             }
           } else {
             reportError(out, "Unrecognized config var: {}", name);

@@ -10,6 +10,7 @@ import java.nio.file.Paths;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -55,12 +56,15 @@ public class PyjinnScript {
         LOGGER.error("No callback found in Pyjinn task for function call {}", functionCallId);
         return false;
       }
+      var script = callback.env.script();
       try {
         callback.function.call(callback.env, scriptValue.get());
       } catch (Exception e) {
         ScriptExceptionHandler.reportException(systemMessageQueue, e);
-        if (ScriptExceptionHandler.containsJavaAccessDenied(e)) {
-          callback.env.script().exit(1);
+        if (ScriptExceptionHandler.containsInstructionLimitExceeded(e)) {
+          script.exit(2);
+        } else if (ScriptExceptionHandler.containsJavaAccessDenied(e)) {
+          script.exit(1);
         }
       }
       return true;
@@ -128,7 +132,7 @@ public class PyjinnScript {
       } catch (Exception e) {
         isRunningScriptGlobals = false;
         ScriptExceptionHandler.reportException(systemMessageQueue, e);
-        script.exit(1);
+        script.exit(ScriptExceptionHandler.containsInstructionLimitExceeded(e) ? 2 : 1);
         return;
       }
 
@@ -189,12 +193,12 @@ public class PyjinnScript {
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
-    String fallbackName =
-        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    String fallbackName = boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
     var accessPolicy =
         config
-            .javaAccessConfig()
-            .createPolicyForScript(boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+            .permissionsConfig()
+            .createJavaAccessPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
     return createJob(
         jobId,
         parentJobId,
@@ -220,13 +224,75 @@ public class PyjinnScript {
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
+    String fallbackName =
+        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    var instructionLimitPolicy =
+        config
+            .permissionsConfig()
+            .createInstructionLimitPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        instructionLimitPolicy,
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      long maxInstructionsPerCycle,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle),
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
     var script =
         loadScript(
             boundCommand.command(),
             scriptCode,
             config.scriptConfig().pyjinnImportPath(),
             nameMappings,
-            accessPolicy);
+            accessPolicy,
+            instructionLimitPolicy);
     var job =
         new PyjinnJob(
             jobId,
@@ -339,6 +405,40 @@ public class PyjinnScript {
       NameMappings nameMappings,
       JavaAccessPolicy accessPolicy)
       throws Exception {
+    return loadScript(
+        argv,
+        scriptCode,
+        pyjinnImportPath,
+        nameMappings,
+        accessPolicy,
+        Script.UNLIMITED_INSTRUCTIONS);
+  }
+
+  public static Script loadScript(
+      String[] argv,
+      String scriptCode,
+      ImmutableList<FilePattern> pyjinnImportPath,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      long maxInstructionsPerCycle)
+      throws Exception {
+    return loadScript(
+        argv,
+        scriptCode,
+        pyjinnImportPath,
+        nameMappings,
+        accessPolicy,
+        PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle));
+  }
+
+  public static Script loadScript(
+      String[] argv,
+      String scriptCode,
+      ImmutableList<FilePattern> pyjinnImportPath,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy)
+      throws Exception {
     final String scriptFilename;
     if (argv[0].toLowerCase().endsWith(".pyj")) {
       scriptFilename = argv[0];
@@ -347,7 +447,7 @@ public class PyjinnScript {
     }
 
     var moduleHandler = new MinescriptModuleHandler(pyjinnImportPath);
-    var script =
+    var scriptBuilder =
         Script.builder()
             .filename(scriptFilename)
             .classLoader(PyjinnScript.class.getClassLoader())
@@ -356,8 +456,9 @@ public class PyjinnScript {
             .toPrettyClassName(nameMappings::getPrettyClassName)
             .toRuntimeFieldName(nameMappings::getRuntimeFieldName)
             .toRuntimeMethodNames(nameMappings::getRuntimeMethodNames)
-            .accessPolicy(accessPolicy)
-            .build();
+            .accessPolicy(accessPolicy);
+    Objects.requireNonNull(instructionLimitPolicy, "instructionLimitPolicy").applyTo(scriptBuilder);
+    var script = scriptBuilder.build();
 
     script.vars.__setitem__("sys_version", Script.versionInfo().toString());
     script.vars.__setitem__("sys_argv", argv);

@@ -351,17 +351,25 @@ public class Minescript {
   }
 
   private static void onWorldConnectionChange(boolean connected) {
-    ScriptValue eventValue = null;
-    for (var listener : worldListeners.values()) {
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          var event = new WorldEvent();
-          event.connected = connected;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (worldListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var listener : worldListeners.values()) {
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            var event = new WorldEvent();
+            event.connected = connected;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          listener.respond(eventValue);
         }
-        listener.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
@@ -815,8 +823,9 @@ public class Minescript {
       String fallbackName = command.command().length > 0 ? command.command()[0] : "<stdin>";
       var accessPolicy =
           config
-              .javaAccessConfig()
-              .createPolicyForScript(command.scriptPath(), fallbackName, systemMessageQueue);
+              .permissionsConfig()
+              .createJavaAccessPolicyForScript(
+                  command.scriptPath(), fallbackName, systemMessageQueue);
       var job =
           new Job.SubprocessJob(
               jobId,
@@ -900,6 +909,25 @@ public class Minescript {
 
   private static JobManager jobs = new JobManager();
 
+  static void registerJobForTesting(JobControl job) {
+    jobs.getMap().put(job.jobId(), job);
+  }
+
+  static void unregisterJobForTesting(int jobId) {
+    jobs.getMap().remove(jobId);
+  }
+
+  static boolean hasJobForTesting(int jobId) {
+    return jobs.getMap().containsKey(jobId);
+  }
+
+  static void clearJobsForTesting() {
+    for (var job : List.copyOf(jobs.getMap().values())) {
+      job.requestKill();
+    }
+    jobs.getMap().clear();
+  }
+
   public static final SystemMessageQueue systemMessageQueue = new SystemMessageQueue();
 
   public static Script loadPyjinnScript(List<String> scriptCommand, String scriptCode)
@@ -910,15 +938,21 @@ public class Minescript {
         scriptName.toLowerCase().endsWith(".pyj") ? scriptName : scriptName + ".pyj";
     var accessPolicy =
         config
-            .javaAccessConfig()
-            .createPolicyForScript(
+            .permissionsConfig()
+            .createJavaAccessPolicyForScript(
+                /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
+    var instructionLimitPolicy =
+        config
+            .permissionsConfig()
+            .createInstructionLimitPolicyForScript(
                 /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
     return PyjinnScript.loadScript(
         argv,
         scriptCode,
         config.scriptConfig().pyjinnImportPath(),
         mappingsLoader.get(),
-        accessPolicy);
+        accessPolicy,
+        instructionLimitPolicy);
   }
 
   private static boolean checkMinescriptDir() {
@@ -1503,77 +1537,150 @@ public class Minescript {
   private static List<String> commandSuggestions = new ArrayList<>();
 
   public static void onKeyboardEvent(int key, int scanCode, int action, int modifiers) {
-    ScriptValue eventValue = null;
-    for (var entry : keyEventListeners.entrySet()) {
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          String screenName = getScreenName().orElse(null);
-          long timeMillis = System.currentTimeMillis();
-          var event = new KeyEvent();
-          event.key = key;
-          event.scan_code = scanCode;
-          event.action = action;
-          event.modifiers = modifiers;
-          event.time = timeMillis / 1000.;
-          event.screen = screenName;
-          eventValue = ScriptValue.of(event);
+    if (keyEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var entry : keyEventListeners.entrySet()) {
+        var listener = entry.getValue();
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            String screenName = getScreenName().orElse(null);
+            long timeMillis = System.currentTimeMillis();
+            var event = new KeyEvent();
+            event.key = key;
+            event.scan_code = scanCode;
+            event.action = action;
+            event.modifiers = modifiers;
+            event.time = timeMillis / 1000.;
+            event.screen = screenName;
+            eventValue = ScriptValue.of(event);
+          }
+          if (config != null && config.debugOutput()) {
+            LOGGER.info("Forwarding key event to listener {}: {}", entry.getKey(), eventValue);
+          }
+          listener.respond(eventValue);
         }
-        if (config.debugOutput()) {
-          LOGGER.info("Forwarding key event to listener {}: {}", entry.getKey(), eventValue);
-        }
-        listener.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   public static void onMouseClick(int button, int action, int modifiers, double x, double y) {
-    ScriptValue eventValue = null;
-    for (var entry : mouseEventListeners.entrySet()) {
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          String screenName = getScreenName().orElse(null);
-          long timeMillis = System.currentTimeMillis();
-          var event = new MouseEvent();
-          event.button = button;
-          event.action = action;
-          event.modifiers = modifiers;
-          event.time = timeMillis / 1000.;
-          event.x = x;
-          event.y = y;
-          event.screen = screenName;
-          eventValue = ScriptValue.of(event);
+    if (mouseEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var entry : mouseEventListeners.entrySet()) {
+        var listener = entry.getValue();
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            String screenName = getScreenName().orElse(null);
+            long timeMillis = System.currentTimeMillis();
+            var event = new MouseEvent();
+            event.button = button;
+            event.action = action;
+            event.modifiers = modifiers;
+            event.time = timeMillis / 1000.;
+            event.x = x;
+            event.y = y;
+            event.screen = screenName;
+            eventValue = ScriptValue.of(event);
+          }
+          if (config != null && config.debugOutput()) {
+            LOGGER.info("Forwarding mouse event to listener {}: {}", entry.getKey(), eventValue);
+          }
+          listener.respond(eventValue);
         }
-        if (config.debugOutput()) {
-          LOGGER.info("Forwarding mouse event to listener {}: {}", entry.getKey(), eventValue);
-        }
-        listener.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   private static LevelRenderContext levelRenderContext = null;
+  private static List<Script.ExecutionCycle> renderExecutionCycles = null;
 
   public static void onRenderBegin(LevelRenderContext context) {
-    if (config.debugOutput()) {
+    if (config != null && config.debugOutput()) {
       LOGGER.info("Begin render frame");
     }
+    closeRenderExecutionCycles();
     levelRenderContext = context;
+    renderExecutionCycles = openPyjinnExecutionCycles();
   }
 
   public static void onRenderEnd() {
-    levelRenderContext = null;
-    if (config.debugOutput()) {
-      LOGGER.info("End render frame");
-    }
-
-    if (++worldRenderEventCounter % config.ticksPerCycle() == 0) {
-      var minecraft = Minecraft.getInstance();
-      var player = minecraft.player;
-      if (player != null && !jobs.getMap().isEmpty()) {
-        processMessageQueue(false /* processSystemMessages */, job -> job.renderQueue().poll());
+    try {
+      levelRenderContext = null;
+      if (config != null && config.debugOutput()) {
+        LOGGER.info("End render frame");
       }
+
+      if (config != null && ++worldRenderEventCounter % config.ticksPerCycle() == 0) {
+        var minecraft = Minecraft.getInstance();
+        var player = minecraft != null ? minecraft.player : null;
+        if (player != null && !jobs.getMap().isEmpty()) {
+          processMessageQueue(false /* processSystemMessages */, job -> job.renderQueue().poll());
+        }
+      }
+    } finally {
+      closeRenderExecutionCycles();
+    }
+  }
+
+  private static List<Script.ExecutionCycle> openPyjinnExecutionCycles() {
+    List<Script.ExecutionCycle> cycles = null;
+    try {
+      for (var job : jobs.getMap().values()) {
+        if (job instanceof PyjinnScript.PyjinnJob pyjinnJob) {
+          var script = pyjinnJob.script();
+          if (script.maxInstructionsPerCycle() != Script.UNLIMITED_INSTRUCTIONS) {
+            if (cycles == null) {
+              cycles = new ArrayList<>();
+            }
+            cycles.add(script.openExecutionCycle());
+          }
+        }
+      }
+      return cycles;
+    } catch (RuntimeException e) {
+      closePyjinnExecutionCycles(cycles);
+      throw e;
+    }
+  }
+
+  private static void closePyjinnExecutionCycles(List<Script.ExecutionCycle> cycles) {
+    if (cycles == null) {
+      return;
+    }
+    RuntimeException firstException = null;
+    for (var cycle : cycles) {
+      try {
+        cycle.close();
+      } catch (RuntimeException e) {
+        if (firstException == null) {
+          firstException = e;
+        } else {
+          firstException.addSuppressed(e);
+        }
+      }
+    }
+    if (firstException != null) {
+      throw firstException;
+    }
+  }
+
+  private static void closeRenderExecutionCycles() {
+    if (renderExecutionCycles != null) {
+      var cycles = renderExecutionCycles;
+      renderExecutionCycles = null;
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
@@ -1581,7 +1688,7 @@ public class Minescript {
   public static void onRenderPassBegin(String pass) {
     if (levelRenderContext != null) {
       onRender("render_before_" + pass);
-      if (config.debugOutput()) {
+      if (config != null && config.debugOutput()) {
         LOGGER.info("Begin render pass: {}", pass);
       }
     }
@@ -1591,7 +1698,7 @@ public class Minescript {
   public static void onRenderPassEnd(String pass) {
     if (levelRenderContext != null) {
       onRender("render_after_" + pass);
-      if (config.debugOutput()) {
+      if (config != null && config.debugOutput()) {
         LOGGER.info("End render pass: {}", pass);
       }
     }
@@ -1639,26 +1746,34 @@ public class Minescript {
    */
   public static boolean onServerboundPacket(
       Connection connection, Packet<?> packet, ChannelFutureListener sendListener, boolean flush) {
+    if (serverboundPacketListeners.isEmpty()) {
+      return true;
+    }
     boolean cancel = false;
-    ServerboundPacketEvent event = null;
-    ScriptValue eventValue = null;
-    for (var entry : serverboundPacketListeners.entrySet()) {
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          event = new ServerboundPacketEvent();
-          event.connection = connection;
-          event.packet = packet;
-          event.listener = sendListener;
-          event.flush = flush;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
-        }
-        listener.respond(eventValue);
-        if (event.cancelled()) {
-          cancel = true;
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ServerboundPacketEvent event = null;
+      ScriptValue eventValue = null;
+      for (var entry : serverboundPacketListeners.entrySet()) {
+        var listener = entry.getValue();
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            event = new ServerboundPacketEvent();
+            event.connection = connection;
+            event.packet = packet;
+            event.listener = sendListener;
+            event.flush = flush;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          listener.respond(eventValue);
+          if (event.cancelled()) {
+            cancel = true;
+          }
         }
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
     return !cancel;
   }
@@ -1673,24 +1788,32 @@ public class Minescript {
    */
   public static boolean onClientboundPacket(
       ClientPacketListener clientPacketListener, Packet<?> packet) {
+    if (clientboundPacketListeners.isEmpty()) {
+      return true;
+    }
     boolean cancel = false;
-    ClientboundPacketEvent event = null;
-    ScriptValue eventValue = null;
-    for (var entry : clientboundPacketListeners.entrySet()) {
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          event = new ClientboundPacketEvent();
-          event.listener = clientPacketListener;
-          event.packet = packet;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
-        }
-        listener.respond(eventValue);
-        if (event.cancelled()) {
-          cancel = true;
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ClientboundPacketEvent event = null;
+      ScriptValue eventValue = null;
+      for (var entry : clientboundPacketListeners.entrySet()) {
+        var listener = entry.getValue();
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            event = new ClientboundPacketEvent();
+            event.listener = clientPacketListener;
+            event.packet = packet;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          listener.respond(eventValue);
+          if (event.cancelled()) {
+            cancel = true;
+          }
         }
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
     return !cancel;
   }
@@ -1895,28 +2018,34 @@ public class Minescript {
   public static boolean onClientChatReceived(Component message) {
     boolean cancel = false;
     String text = message.getString();
-    ScriptValue eventValue = null;
-
-    var iter = chatEventListeners.entrySet().iterator();
-    while (iter.hasNext()) {
-      var entry = iter.next();
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          var event = new ChatEvent();
-          event.type = "chat";
-          event.message = text;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (!chatEventListeners.isEmpty()) {
+      var cycles = openPyjinnExecutionCycles();
+      try {
+        ScriptValue eventValue = null;
+        var iter = chatEventListeners.entrySet().iterator();
+        while (iter.hasNext()) {
+          var entry = iter.next();
+          var listener = entry.getValue();
+          if (listener.isActive()) {
+            if (eventValue == null) {
+              var event = new ChatEvent();
+              event.type = "chat";
+              event.message = text;
+              event.time = System.currentTimeMillis() / 1000.;
+              eventValue = ScriptValue.of(event);
+            }
+            if (config != null && config.debugOutput()) {
+              LOGGER.info("Forwarding chat message to listener {}: {}", entry.getKey(), eventValue);
+            }
+            listener.respond(eventValue);
+          }
         }
-        if (config.debugOutput()) {
-          LOGGER.info("Forwarding chat message to listener {}: {}", entry.getKey(), eventValue);
-        }
-        listener.respond(eventValue);
+      } finally {
+        closePyjinnExecutionCycles(cycles);
       }
     }
 
-    if (config.minescriptOnChatReceivedEvent()) {
+    if (config != null && config.minescriptOnChatReceivedEvent()) {
       // Respond to messages like this one sent from a command block:
       // [execute as Dev run tell Dev \eval 1+2]
       var matcher = CHAT_WHISPER_MESSAGE_RE.matcher(text);
@@ -1936,23 +2065,31 @@ public class Minescript {
   }
 
   private static void handleChunkEvent(int chunkX, int chunkZ, boolean loaded) {
-    ScriptValue eventValue = null;
-    for (var handler : chunkEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          int worldX = chunkCoordToWorldCoord(chunkX);
-          int worldZ = chunkCoordToWorldCoord(chunkZ);
-          var event = new ChunkEvent();
-          event.loaded = loaded;
-          event.x_min = worldX;
-          event.z_min = worldZ;
-          event.x_max = worldX + 15;
-          event.z_max = worldZ + 15;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (chunkEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : chunkEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            int worldX = chunkCoordToWorldCoord(chunkX);
+            int worldZ = chunkCoordToWorldCoord(chunkZ);
+            var event = new ChunkEvent();
+            event.loaded = loaded;
+            event.x_min = worldX;
+            event.z_min = worldZ;
+            event.x_max = worldX + 15;
+            event.z_max = worldZ + 15;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
@@ -2181,111 +2318,151 @@ public class Minescript {
   }
 
   public static void onAddEntityEvent(Entity entity) {
-    ScriptValue eventValue = null;
-    for (var handler : addEntityEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          boolean includeNbt = false;
-          var event = new AddEntityEvent();
-          event.entity =
-              new EntityExporter(entityPositionInterpolation(), includeNbt).export(entity);
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (addEntityEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : addEntityEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            boolean includeNbt = false;
+            var event = new AddEntityEvent();
+            event.entity =
+                new EntityExporter(entityPositionInterpolation(), includeNbt).export(entity);
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   public static void onBlockUpdateEvent(BlockPos pos, BlockState newState) {
+    if (blockUpdateEventListeners.isEmpty()) {
+      return;
+    }
     var minecraft = Minecraft.getInstance();
     var level = minecraft.level;
-    ScriptValue eventValue = null;
-    for (var handler : blockUpdateEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          var event = new BlockUpdateEvent();
-          event.position[0] = pos.getX();
-          event.position[1] = pos.getY();
-          event.position[2] = pos.getZ();
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : blockUpdateEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            var event = new BlockUpdateEvent();
+            event.position[0] = pos.getX();
+            event.position[1] = pos.getY();
+            event.position[2] = pos.getZ();
 
-          // TODO(maxuser): If a block changes due to local player's mouse click or key press,
-          // the block can change locally before the BlockUpdate packet is received by the client.
-          // Maybe track the current block during mouse and key events via
-          // minecraft.getCameraEntity().pick(...). (see player_get_targeted_block())
-          event.old_state = BlockPositionReader.getBlockStateString(level, pos);
-          event.new_state = BlockPositionReader.blockStateToString(newState);
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+            // TODO(maxuser): If a block changes due to local player's mouse click or key press,
+            // the block can change locally before the BlockUpdate packet is received by the client.
+            // Maybe track the current block during mouse and key events via
+            // minecraft.getCameraEntity().pick(...). (see player_get_targeted_block())
+            event.old_state = BlockPositionReader.getBlockStateString(level, pos);
+            event.new_state = BlockPositionReader.blockStateToString(newState);
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   public static void onTakeItemEvent(Entity player, Entity item, int amount) {
-    ScriptValue eventValue = null;
-    for (var handler : takeItemEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          boolean includeNbt = false;
-          var event = new TakeItemEvent();
-          event.player_uuid = player.getUUID().toString();
-          event.item = new EntityExporter(entityPositionInterpolation(), includeNbt).export(item);
-          event.amount = amount;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (takeItemEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : takeItemEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            boolean includeNbt = false;
+            var event = new TakeItemEvent();
+            event.player_uuid = player.getUUID().toString();
+            event.item = new EntityExporter(entityPositionInterpolation(), includeNbt).export(item);
+            event.amount = amount;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   public static void onDamageEvent(Entity entity, Entity cause, String source) {
-    ScriptValue eventValue = null;
-    for (var handler : damageEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          var event = new DamageEvent();
-          event.entity_uuid = entity.getUUID().toString();
-          event.cause_uuid = cause == null ? null : cause.getUUID().toString();
-          event.source = source;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    if (damageEventListeners.isEmpty()) {
+      return;
+    }
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : damageEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            var event = new DamageEvent();
+            event.entity_uuid = entity.getUUID().toString();
+            event.cause_uuid = cause == null ? null : cause.getUUID().toString();
+            event.source = source;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
   public static void onExplosionEvent(double x, double y, double z, List<BlockPos> toExplode) {
+    if (explosionEventListeners.isEmpty()) {
+      return;
+    }
     var minecraft = Minecraft.getInstance();
     var level = minecraft.level;
-    ScriptValue eventValue = null;
-    for (var handler : explosionEventListeners.values()) {
-      if (handler.isActive()) {
-        if (eventValue == null) {
-          var event = new ExplosionEvent();
+    var cycles = openPyjinnExecutionCycles();
+    try {
+      ScriptValue eventValue = null;
+      for (var handler : explosionEventListeners.values()) {
+        if (handler.isActive()) {
+          if (eventValue == null) {
+            var event = new ExplosionEvent();
 
-          var blockpacker = new BlockPacker();
-          for (var pos : toExplode) {
-            String block = BlockPositionReader.getBlockStateString(level, pos);
-            if (block != null) {
-              blockpacker.setblock(pos.getX(), pos.getY(), pos.getZ(), block);
+            var blockpacker = new BlockPacker();
+            for (var pos : toExplode) {
+              String block = BlockPositionReader.getBlockStateString(level, pos);
+              if (block != null) {
+                blockpacker.setblock(pos.getX(), pos.getY(), pos.getZ(), block);
+              }
             }
+            String encodedBlockpack = blockpacker.pack().toBase64EncodedString();
+
+            event.position[0] = x;
+            event.position[1] = y;
+            event.position[2] = z;
+
+            event.blockpack_base64 = encodedBlockpack;
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
           }
-          String encodedBlockpack = blockpacker.pack().toBase64EncodedString();
-
-          event.position[0] = x;
-          event.position[1] = y;
-          event.position[2] = z;
-
-          event.blockpack_base64 = encodedBlockpack;
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+          handler.respond(eventValue);
         }
-        handler.respond(eventValue);
       }
+    } finally {
+      closePyjinnExecutionCycles(cycles);
     }
   }
 
@@ -4873,36 +5050,43 @@ public class Minescript {
   }
 
   public static void onClientWorldTick() {
-    // Process tick event listeners from Pyjinn scripts.
-    ScriptValue eventValue = null;
-    for (var entry : tickEventListeners.entrySet()) {
-      var listener = entry.getValue();
-      if (listener.isActive()) {
-        if (eventValue == null) {
-          var event = new TickEvent();
-          event.time = System.currentTimeMillis() / 1000.;
-          eventValue = ScriptValue.of(event);
+    var tickExecutionCycles = openPyjinnExecutionCycles();
+    try {
+      // Process tick event listeners from Pyjinn scripts.
+      ScriptValue eventValue = null;
+      for (var entry : tickEventListeners.entrySet()) {
+        var listener = entry.getValue();
+        if (listener.isActive()) {
+          if (eventValue == null) {
+            var event = new TickEvent();
+            event.time = System.currentTimeMillis() / 1000.;
+            eventValue = ScriptValue.of(event);
+          }
+          listener.respond(eventValue);
         }
-        listener.respond(eventValue);
-      }
-    }
-
-    lastTickStartTime = System.currentTimeMillis();
-    if (++clientTickEventCounter % config.ticksPerCycle() == 0) {
-      var minecraft = Minecraft.getInstance();
-      var player = minecraft.player;
-
-      String worldName = getWorldName();
-      if (!autorunHandled.getAndSet(true) && worldName != null) {
-        systemMessageQueue.clear();
-        config.load();
-        reportConfigLoadErrors();
-        handleAutorun(worldName);
       }
 
-      if (player != null && (!systemMessageQueue.isEmpty() || !jobs.getMap().isEmpty())) {
-        processMessageQueue(true /* processSystemMessages */, job -> job.tickQueue().poll());
+      lastTickStartTime = System.currentTimeMillis();
+      if (config != null && ++clientTickEventCounter % config.ticksPerCycle() == 0) {
+        var minecraft = Minecraft.getInstance();
+        if (minecraft != null) {
+          var player = minecraft.player;
+
+          String worldName = getWorldName();
+          if (!autorunHandled.getAndSet(true) && worldName != null) {
+            systemMessageQueue.clear();
+            config.load();
+            reportConfigLoadErrors();
+            handleAutorun(worldName);
+          }
+
+          if (player != null && (!systemMessageQueue.isEmpty() || !jobs.getMap().isEmpty())) {
+            processMessageQueue(true /* processSystemMessages */, job -> job.tickQueue().poll());
+          }
+        }
       }
+    } finally {
+      closePyjinnExecutionCycles(tickExecutionCycles);
     }
   }
 

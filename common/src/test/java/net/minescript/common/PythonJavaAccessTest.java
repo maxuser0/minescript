@@ -398,17 +398,21 @@ public class PythonJavaAccessTest {
 
   @Test
   public void auditModeDeduplicatesPythonJavaAccessChecks(@TempDir Path tempDir) throws Exception {
-    var accessConfig = new JavaAccessConfig(tempDir);
-    accessConfig.addPolicy(
-        "strict",
-        new JavaAccessConfig.PolicyConfig(
-            /* audit= */ false, List.of("deny all", "allow java.lang.Math::abs")));
-    accessConfig.addBinding("audited.py", "audit:strict");
+    var permsConfig = new PermissionsConfig(tempDir);
+    permsConfig.addEntry(
+        "audited.py",
+        """
+        {
+          "audit": true,
+          "java_access": ["deny all", "allow java.lang.Math::abs"]
+        }
+        """);
 
     var queue = new SystemMessageQueue();
     var policy =
-        (JavaAccessConfig.AuditingJavaAccessPolicy)
-            accessConfig.createPolicyForScript(tempDir.resolve("audited.py"), "audited.py", queue);
+        (PermissionsConfig.AuditingJavaAccessPolicy)
+            permsConfig.createJavaAccessPolicyForScript(
+                tempDir.resolve("audited.py"), "audited.py", queue);
 
     var objects = newTracker(tempDir);
     var mappings = new NoNameMappings();
@@ -550,50 +554,49 @@ public class PythonJavaAccessTest {
   }
 
   @Test
-  public void extensionlessAndGlobBindingsMatchPythonScripts(@TempDir Path tempDir) {
-    var accessConfig = new JavaAccessConfig(tempDir);
-    accessConfig.addPolicy("p_all", new JavaAccessConfig.PolicyConfig(null, List.of("deny all")));
-    accessConfig.addPolicy(
-        "p_root_py",
-        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.lang.Math")));
-    accessConfig.addPolicy(
-        "p_any_py",
-        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.util.List")));
-    accessConfig.addPolicy(
-        "p_exact",
-        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.lang.String")));
-    accessConfig.addPolicy(
-        "p_py_only",
-        new JavaAccessConfig.PolicyConfig(null, List.of("deny all", "allow java.lang.Integer")));
-
-    accessConfig.addBinding("*", "p_all");
-    accessConfig.addBinding("**.py", "p_any_py");
-    accessConfig.addBinding("*.py", "p_root_py");
-    accessConfig.addBinding("sub/tool", "p_exact");
-    accessConfig.addBinding("only_py.py", "p_py_only");
+  public void extensionlessAndDirectoryPermissionsMatchPythonScripts(@TempDir Path tempDir) {
+    var permsConfig = new PermissionsConfig(tempDir);
+    permsConfig.addEntry("*", "{\"java_access\":[\"deny all\"]}");
+    permsConfig.addEntry(
+        "./*", "{\"java_access\":[\"deny all\",\"allow java.lang.Math\"]}");
+    permsConfig.addEntry(
+        "nested/**", "{\"java_access\":[\"deny all\",\"allow java.util.List\"]}");
+    permsConfig.addEntry(
+        "sub/tool", "{\"java_access\":[\"deny all\",\"allow java.lang.String\"]}");
+    permsConfig.addEntry(
+        "only_py.py", "{\"java_access\":[\"deny all\",\"allow java.lang.Integer\"]}");
 
     // Extensionless "sub/tool" matches both sub/tool.py and sub/tool.pyj.
     assertEquals(
-        "p_exact", accessConfig.resolve(tempDir.resolve("sub/tool.py"), "sub/tool.py").policyLabel());
+        "permissions[sub/tool]",
+        permsConfig.resolveJavaAccess(tempDir.resolve("sub/tool.py"), "sub/tool.py").policyLabel());
     assertEquals(
-        "p_exact",
-        accessConfig.resolve(tempDir.resolve("sub/tool.pyj"), "sub/tool.pyj").policyLabel());
+        "permissions[sub/tool]",
+        permsConfig
+            .resolveJavaAccess(tempDir.resolve("sub/tool.pyj"), "sub/tool.pyj")
+            .policyLabel());
 
-    // Explicit "only_py.py" matches .py but NOT .pyj.
+    // Explicit "only_py.py" matches .py but NOT .pyj (which falls back to ./*).
     assertEquals(
-        "p_py_only",
-        accessConfig.resolve(tempDir.resolve("only_py.py"), "only_py.py").policyLabel());
+        "permissions[only_py.py]",
+        permsConfig
+            .resolveJavaAccess(tempDir.resolve("only_py.py"), "only_py.py")
+            .policyLabel());
     assertEquals(
-        "p_all",
-        accessConfig.resolve(tempDir.resolve("only_py.pyj"), "only_py.pyj").policyLabel());
+        "permissions[./*]",
+        permsConfig
+            .resolveJavaAccess(tempDir.resolve("only_py.pyj"), "only_py.pyj")
+            .policyLabel());
 
-    // Root .py matches *.py (tie on glob literalPrefix=0 -> later *.py beats earlier **.py).
+    // Root .py matches ./*, while nested .py matches nested/**.
     assertEquals(
-        "p_root_py", accessConfig.resolve(tempDir.resolve("top.py"), "top.py").policyLabel());
-    // Subdirectory .py does not match *.py, falls back to **.py.
+        "permissions[./*]",
+        permsConfig.resolveJavaAccess(tempDir.resolve("top.py"), "top.py").policyLabel());
     assertEquals(
-        "p_any_py",
-        accessConfig.resolve(tempDir.resolve("nested/script.py"), "nested/script.py").policyLabel());
+        "permissions[nested/**]",
+        permsConfig
+            .resolveJavaAccess(tempDir.resolve("nested/script.py"), "nested/script.py")
+            .policyLabel());
   }
 
   @Test
@@ -603,16 +606,13 @@ public class PythonJavaAccessTest {
     Files.writeString(
         configFile,
         """
-        java_access_policy[default] = {
-          "rules": ["deny all"]
-        }
-        java_access_policy[custom] = {
-          "rules": ["deny all", "allow java.lang.Math"]
-        }
-
         # Declared BEFORE the custom `command` entry to verify order independence.
-        java_access[*] = default
-        java_access[sub/runner] = custom
+        permissions[*] = {
+          "java_access": ["deny all"]
+        }
+        permissions[sub/runner] = {
+          "java_access": ["deny all", "allow java.lang.Math"]
+        }
 
         command = {
           "extension": ".lua",
@@ -628,24 +628,24 @@ public class PythonJavaAccessTest {
 
     // Extensionless binding matches built-in .pyj and custom-configured .lua.
     assertEquals(
-        "custom",
+        "permissions[sub/runner]",
         config
-            .javaAccessConfig()
-            .resolve(tempDir.resolve("sub/runner.pyj"), "sub/runner.pyj")
+            .permissionsConfig()
+            .resolveJavaAccess(tempDir.resolve("sub/runner.pyj"), "sub/runner.pyj")
             .policyLabel());
     assertEquals(
-        "custom",
+        "permissions[sub/runner]",
         config
-            .javaAccessConfig()
-            .resolve(tempDir.resolve("sub/runner.lua"), "sub/runner.lua")
+            .permissionsConfig()
+            .resolveJavaAccess(tempDir.resolve("sub/runner.lua"), "sub/runner.lua")
             .policyLabel());
 
     // Unconfigured extension (.rb) is NOT stripped, so it falls back to catch-all.
     assertEquals(
-        "default",
+        "permissions[*]",
         config
-            .javaAccessConfig()
-            .resolve(tempDir.resolve("sub/runner.rb"), "sub/runner.rb")
+            .permissionsConfig()
+            .resolveJavaAccess(tempDir.resolve("sub/runner.rb"), "sub/runner.rb")
             .policyLabel());
   }
 }

@@ -6,6 +6,7 @@ package net.minescript.common;
 import java.lang.reflect.InvocationTargetException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.pyjinn.interpreter.InstructionLimitExceededException;
 import org.pyjinn.interpreter.JavaAccessDeniedException;
 import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.PyjException;
@@ -64,6 +65,39 @@ class ScriptExceptionHandler {
     }
   }
 
+  /**
+   * Reports a new peak audit-mode instruction limit exceedance to the user chat and {@code
+   * latest.log} with a ready-to-copy {@code max_pyjinn_global_instructions} or {@code
+   * max_pyjinn_instructions_per_cycle} setting for {@code config.txt}.
+   */
+  public static void reportInstructionLimitAudit(
+      SystemMessageQueue systemMessageQueue,
+      String scriptName,
+      String policyLabel,
+      boolean isGlobal,
+      long instructionsExecuted,
+      long instructionLimit) {
+    String fieldName =
+        isGlobal ? "max_pyjinn_global_instructions" : "max_pyjinn_instructions_per_cycle";
+    String scope = isGlobal ? "global execution ran" : "cycle executed";
+    String message =
+        ("[%s audit] %s (%s): %s %d instructions (limit %d) — to allow in config.txt: \"%s\": %d")
+            .formatted(
+                fieldName,
+                scriptName,
+                policyLabel,
+                scope,
+                instructionsExecuted,
+                instructionLimit,
+                fieldName,
+                instructionsExecuted);
+    if (systemMessageQueue != null) {
+      systemMessageQueue.logUserInfo("{}", message);
+    } else {
+      LOGGER.warn("{}", message);
+    }
+  }
+
   /** Returns true if {@code t} is or wraps a {@link JavaAccessDeniedException}. */
   static boolean containsJavaAccessDenied(Throwable t) {
     return findJavaAccessDenied(t) != null;
@@ -71,10 +105,26 @@ class ScriptExceptionHandler {
 
   /** Unwraps and returns the first {@link JavaAccessDeniedException} in {@code t}, or null. */
   static JavaAccessDeniedException findJavaAccessDenied(Throwable t) {
+    return findCause(t, JavaAccessDeniedException.class);
+  }
+
+  /** Returns true if {@code t} is or wraps an {@link InstructionLimitExceededException}. */
+  static boolean containsInstructionLimitExceeded(Throwable t) {
+    return findInstructionLimitExceeded(t) != null;
+  }
+
+  /**
+   * Unwraps and returns the first {@link InstructionLimitExceededException} in {@code t}, or null.
+   */
+  static InstructionLimitExceededException findInstructionLimitExceeded(Throwable t) {
+    return findCause(t, InstructionLimitExceededException.class);
+  }
+
+  private static <T extends Throwable> T findCause(Throwable t, Class<T> targetType) {
     Throwable current = t;
     while (current != null) {
-      if (current instanceof JavaAccessDeniedException denied) {
-        return denied;
+      if (targetType.isInstance(current)) {
+        return targetType.cast(current);
       }
       final Throwable next;
       if (current instanceof PyjException pe && pe.thrown instanceof Throwable thrown) {
