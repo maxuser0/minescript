@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.pyjinn.interpreter.InstructionLimitHandler;
@@ -48,18 +49,65 @@ import org.pyjinn.interpreter.Script;
  * </ul>
  *
  * <p>Resolution walks from most specific to least specific with per-field fallback. List fields
- * ({@code java_access}) may begin with {@code "inherit"} to splice in rules from the nearest
- * enclosing permissions entry defining that field.
+ * ({@code java_access}, {@code event_access}) may begin with {@code "inherit"} to splice in rules
+ * from the nearest enclosing permissions entry defining that field.
  */
 public class PermissionsConfig {
   private static final Logger LOGGER = LogManager.getLogger();
 
   static final List<String> DEFAULT_SCRIPT_EXTENSIONS = List.of(".pyj", ".py");
   static final String INHERIT_DIRECTIVE = "inherit";
+  private static final String RENDER_ALIAS = "render";
+  private static final String RENDER_CANONICAL = "render_after_main";
+  private static final Pattern EXACT_RENDER_EVENT_RE =
+      Pattern.compile("render_(before|after)_[^\\s*]+");
   private static final boolean IS_CASE_INSENSITIVE_OS = isCaseInsensitiveOs();
 
   private static final JavaAccessRules FAIL_CLOSED_JAVA_RULES =
       JavaAccessRules.builder().denyAll().onDeniedThrowOutOfScript().build();
+
+  private enum EventMatchKind {
+    ALL,
+    RENDER_ALL,
+    RENDER_BEFORE_ALL,
+    RENDER_AFTER_ALL,
+    EXACT
+  }
+
+  /** A single parsed allow/deny rule in a {@code permissions[...]} {@code event_access} array. */
+  static final class EventRule {
+    private final boolean allow;
+    private final EventMatchKind matchKind;
+    private final String exactEventName;
+
+    EventRule(boolean allow, EventMatchKind matchKind, String exactEventName) {
+      this.allow = allow;
+      this.matchKind = matchKind;
+      this.exactEventName = exactEventName;
+    }
+
+    boolean allow() {
+      return allow;
+    }
+
+    EventMatchKind matchKind() {
+      return matchKind;
+    }
+
+    boolean matches(String canonicalEventName) {
+      return switch (matchKind) {
+        case ALL -> true;
+        case RENDER_ALL -> Minescript.RENDER_EVENT_NAME_RE.matcher(canonicalEventName).matches();
+        case RENDER_BEFORE_ALL ->
+            canonicalEventName.startsWith("render_before_")
+                && Minescript.RENDER_EVENT_NAME_RE.matcher(canonicalEventName).matches();
+        case RENDER_AFTER_ALL ->
+            canonicalEventName.startsWith("render_after_")
+                && Minescript.RENDER_EVENT_NAME_RE.matcher(canonicalEventName).matches();
+        case EXACT -> exactEventName.equals(canonicalEventName);
+      };
+    }
+  }
 
   enum PatternKind {
     EXACT,
@@ -194,6 +242,8 @@ public class PermissionsConfig {
     private final Boolean audit;
     private final boolean inheritJavaAccess;
     private final List<String> javaAccessRules;
+    private final boolean inheritEventAccess;
+    private final List<EventRule> eventAccessRules;
     private final Long maxPyjinnInstructionsPerCycle;
     private final Long maxPyjinnGlobalInstructions;
     private final boolean failedClosed;
@@ -205,6 +255,8 @@ public class PermissionsConfig {
         Boolean audit,
         boolean inheritJavaAccess,
         List<String> javaAccessRules,
+        boolean inheritEventAccess,
+        List<EventRule> eventAccessRules,
         Long maxPyjinnInstructionsPerCycle,
         Long maxPyjinnGlobalInstructions,
         boolean failedClosed,
@@ -214,6 +266,8 @@ public class PermissionsConfig {
       this.audit = audit;
       this.inheritJavaAccess = inheritJavaAccess;
       this.javaAccessRules = javaAccessRules == null ? null : List.copyOf(javaAccessRules);
+      this.inheritEventAccess = inheritEventAccess;
+      this.eventAccessRules = eventAccessRules == null ? null : List.copyOf(eventAccessRules);
       this.maxPyjinnInstructionsPerCycle = maxPyjinnInstructionsPerCycle;
       this.maxPyjinnGlobalInstructions = maxPyjinnGlobalInstructions;
       this.failedClosed = failedClosed;
@@ -248,6 +302,14 @@ public class PermissionsConfig {
       return javaAccessRules;
     }
 
+    public boolean inheritEventAccess() {
+      return inheritEventAccess;
+    }
+
+    List<EventRule> eventAccessRules() {
+      return eventAccessRules;
+    }
+
     public Long maxPyjinnInstructionsPerCycle() {
       return maxPyjinnInstructionsPerCycle;
     }
@@ -271,6 +333,8 @@ public class PermissionsConfig {
           /* audit= */ false,
           /* inheritJavaAccess= */ false,
           /* javaAccessRules= */ null,
+          /* inheritEventAccess= */ false,
+          /* eventAccessRules= */ null,
           /* maxPyjinnInstructionsPerCycle= */ null,
           /* maxPyjinnGlobalInstructions= */ null,
           /* failedClosed= */ true,
@@ -294,6 +358,140 @@ public class PermissionsConfig {
         return new AuditingJavaAccessPolicy(scriptName, policyLabel, rules, systemMessageQueue);
       }
       return rules;
+    }
+  }
+
+  /** Resolved event access policy for a specific script invocation. */
+  public record ResolvedEventAccess(
+      String policyLabel,
+      List<EventRule> rules,
+      boolean audit,
+      boolean failedClosed,
+      boolean allowAll) {
+
+    public static final ResolvedEventAccess UNRESTRICTED =
+        new ResolvedEventAccess("<unrestricted>", List.of(), false, false, true);
+
+    public EventAccessPolicy createPolicyForScript(
+        String scriptName, SystemMessageQueue systemMessageQueue) {
+      if (allowAll) {
+        return new EventAccessPolicy(
+            scriptName, policyLabel, List.of(), false, false, true, systemMessageQueue);
+      }
+      return new EventAccessPolicy(
+          scriptName,
+          policyLabel,
+          rules,
+          audit && !failedClosed,
+          failedClosed,
+          false,
+          systemMessageQueue);
+    }
+  }
+
+  /** Per-script policy enforcing (or auditing) event listener registrations. */
+  public static final class EventAccessPolicy {
+    private static final EventAccessPolicy ALLOW_ALL =
+        new EventAccessPolicy("<script>", "<unrestricted>", List.of(), false, false, true, null);
+
+    private final String scriptName;
+    private final String policyLabel;
+    private final List<EventRule> rules;
+    private final boolean audit;
+    private final boolean failedClosed;
+    private final boolean allowAll;
+    private final SystemMessageQueue systemMessageQueue;
+    private final Set<String> reportedDeniedEvents =
+        Collections.synchronizedSet(new LinkedHashSet<>());
+
+    EventAccessPolicy(
+        String scriptName,
+        String policyLabel,
+        List<EventRule> rules,
+        boolean audit,
+        boolean failedClosed,
+        boolean allowAll,
+        SystemMessageQueue systemMessageQueue) {
+      this.scriptName = Objects.requireNonNull(scriptName, "scriptName");
+      this.policyLabel = Objects.requireNonNull(policyLabel, "policyLabel");
+      this.rules = List.copyOf(rules);
+      this.audit = audit && !failedClosed;
+      this.failedClosed = failedClosed;
+      this.allowAll = allowAll;
+      this.systemMessageQueue = systemMessageQueue;
+    }
+
+    public static EventAccessPolicy allowAll() {
+      return ALLOW_ALL;
+    }
+
+    public String scriptName() {
+      return scriptName;
+    }
+
+    public String policyLabel() {
+      return policyLabel;
+    }
+
+    public boolean audit() {
+      return audit;
+    }
+
+    public boolean failedClosed() {
+      return failedClosed;
+    }
+
+    /** Returns whether the configured rules permit {@code eventName} (ignoring audit mode). */
+    public boolean isAllowed(String eventName) {
+      if (allowAll) {
+        return true;
+      }
+      if (failedClosed || rules.isEmpty() || eventName == null) {
+        return false;
+      }
+      String canonical = normalizeEventName(eventName);
+      boolean allowed = startsWithSpecificDenial(rules);
+      for (EventRule rule : rules) {
+        if (rule.matches(canonical)) {
+          allowed = rule.allow();
+        }
+      }
+      return allowed;
+    }
+
+    /**
+     * Checks whether {@code eventName} may be registered by this script. In audit mode, logs each
+     * unique would-be denied event once and permits registration to continue; otherwise throws
+     * {@link EventAccessDeniedException}.
+     */
+    public void checkAllowed(String eventName) {
+      if (isAllowed(eventName)) {
+        return;
+      }
+      if (audit) {
+        String canonical = normalizeEventName(eventName);
+        if (reportedDeniedEvents.add(canonical)) {
+          ScriptExceptionHandler.reportEventAccessAudit(
+              systemMessageQueue, scriptName, policyLabel, canonical);
+        }
+        return;
+      }
+      throw new EventAccessDeniedException(eventName, scriptName, policyLabel);
+    }
+
+    /** Returns the deduplicated would-be denied event names recorded in audit mode so far. */
+    public List<String> recordedDeniedEvents() {
+      synchronized (reportedDeniedEvents) {
+        return List.copyOf(reportedDeniedEvents);
+      }
+    }
+
+    private static boolean startsWithSpecificDenial(List<EventRule> rules) {
+      if (rules.isEmpty()) {
+        return false;
+      }
+      EventRule first = rules.get(0);
+      return !first.allow() && first.matchKind() != EventMatchKind.ALL;
     }
   }
 
@@ -572,6 +770,8 @@ public class PermissionsConfig {
               /* audit= */ false,
               /* inheritJavaAccess= */ false,
               /* javaAccessRules= */ null,
+              /* inheritEventAccess= */ false,
+              /* eventAccessRules= */ null,
               /* maxPyjinnInstructionsPerCycle= */ null,
               /* maxPyjinnGlobalInstructions= */ null,
               /* failedClosed= */ true,
@@ -608,6 +808,13 @@ public class PermissionsConfig {
           reportOnce.accept(error);
         }
       }
+      if (entry.inheritEventAccess()) {
+        String error = validateInheritChainForEventAccess(entry);
+        if (error != null) {
+          toFailClosed.putIfAbsent(key, error);
+          reportOnce.accept(error);
+        }
+      }
     }
 
     for (var fail : toFailClosed.entrySet()) {
@@ -638,6 +845,29 @@ public class PermissionsConfig {
     }
     return ("permissions[%s] uses 'inherit' in java_access, but no enclosing permissions entry"
             + " defines java_access")
+        .formatted(entry.rawPattern());
+  }
+
+  private String validateInheritChainForEventAccess(PermissionEntry entry) {
+    List<String> enclosingKeys = enclosingKeysForPattern(entry.pattern());
+    for (String ancestorKey : enclosingKeys) {
+      PermissionEntry ancestor = entriesByKey.get(normalizeLookupKey(ancestorKey));
+      if (ancestor == null) {
+        continue;
+      }
+      if (ancestor.failedClosed()) {
+        return "permissions[%s] inherits event_access from failed-closed permissions[%s]"
+            .formatted(entry.rawPattern(), ancestor.rawPattern());
+      }
+      if (ancestor.eventAccessRules() != null) {
+        if (!ancestor.inheritEventAccess()) {
+          return null;
+        }
+        // Ancestor also uses "inherit"; keep walking up the enclosing chain.
+      }
+    }
+    return ("permissions[%s] uses 'inherit' in event_access, but no enclosing permissions entry"
+            + " defines event_access")
         .formatted(entry.rawPattern());
   }
 
@@ -734,6 +964,90 @@ public class PermissionsConfig {
     if (resolved.failedClosed()) {
       String message =
           "Java access policy failed closed for '%s': %s (check config.txt and logs/latest.log)"
+              .formatted(displayName, resolved.policyLabel());
+      if (systemMessageQueue != null) {
+        systemMessageQueue.logUserError("{}", message);
+      } else {
+        LOGGER.error("{}", message);
+      }
+    }
+    return resolved.createPolicyForScript(displayName, systemMessageQueue);
+  }
+
+  /**
+   * Resolves the effective {@link ResolvedEventAccess} for the given script by walking matching
+   * {@code permissions[...]} entries from most specific to least specific.
+   */
+  public synchronized ResolvedEventAccess resolveEventAccess(
+      Path scriptPath, String fallbackName) {
+    List<PermissionEntry> chain = matchingEntries(scriptPath, fallbackName);
+    if (chain.isEmpty()) {
+      return ResolvedEventAccess.UNRESTRICTED;
+    }
+
+    Boolean resolvedAudit = null;
+    for (PermissionEntry entry : chain) {
+      if (entry.failedClosed()) {
+        break;
+      }
+      if (entry.audit() != null) {
+        resolvedAudit = entry.audit();
+        break;
+      }
+    }
+
+    var layers = new ArrayList<PermissionEntry>();
+    boolean needAncestor = false;
+    for (PermissionEntry entry : chain) {
+      if (entry.failedClosed()) {
+        String label =
+            "permissions[%s] (%s)".formatted(entry.rawPattern(), entry.errorMessage());
+        return new ResolvedEventAccess(
+            label, List.of(), /* audit= */ false, /* failedClosed= */ true, /* allowAll= */ false);
+      }
+      if (entry.eventAccessRules() != null) {
+        layers.add(entry);
+        if (entry.inheritEventAccess()) {
+          needAncestor = true;
+        } else {
+          needAncestor = false;
+          break;
+        }
+      }
+    }
+
+    if (layers.isEmpty()) {
+      return ResolvedEventAccess.UNRESTRICTED;
+    }
+    if (needAncestor) {
+      PermissionEntry first = layers.get(0);
+      String label =
+          ("permissions[%s] (uses 'inherit' in event_access, but no enclosing permissions entry"
+                  + " defines event_access)")
+              .formatted(first.rawPattern());
+      return new ResolvedEventAccess(
+          label, List.of(), /* audit= */ false, /* failedClosed= */ true, /* allowAll= */ false);
+    }
+
+    var combinedRules = new ArrayList<EventRule>();
+    for (int i = layers.size() - 1; i >= 0; --i) {
+      combinedRules.addAll(layers.get(i).eventAccessRules());
+    }
+
+    String label = formatPolicyLabel(layers);
+    boolean effectiveAudit = resolvedAudit != null && resolvedAudit;
+    return new ResolvedEventAccess(
+        label, List.copyOf(combinedRules), effectiveAudit, /* failedClosed= */ false, false);
+  }
+
+  /** Convenience helper resolving and instantiating a per-script {@link EventAccessPolicy}. */
+  public EventAccessPolicy createEventAccessPolicyForScript(
+      Path scriptPath, String fallbackName, SystemMessageQueue systemMessageQueue) {
+    String displayName = resolveScriptId(scriptPath, fallbackName);
+    ResolvedEventAccess resolved = resolveEventAccess(scriptPath, fallbackName);
+    if (resolved.failedClosed()) {
+      String message =
+          "Event access policy failed closed for '%s': %s (check config.txt and logs/latest.log)"
               .formatted(displayName, resolved.policyLabel());
       if (systemMessageQueue != null) {
         systemMessageQueue.logUserError("{}", message);
@@ -993,6 +1307,8 @@ public class PermissionsConfig {
     Boolean audit = null;
     boolean inheritJavaAccess = false;
     List<String> javaAccessRules = null;
+    boolean inheritEventAccess = false;
+    List<EventRule> eventAccessRules = null;
     Long maxInstructions = null;
     Long maxGlobalInstructions = null;
 
@@ -1012,6 +1328,11 @@ public class PermissionsConfig {
           inheritJavaAccess = parsed.inherit();
           javaAccessRules = parsed.rules();
         }
+        case "event_access" -> {
+          var parsed = parseEventAccessArray(pattern.rawPattern(), val);
+          inheritEventAccess = parsed.inherit();
+          eventAccessRules = parsed.rules();
+        }
         case "max_pyjinn_instructions_per_cycle" ->
             maxInstructions = parseInstructionLimit(pattern.rawPattern(), key, val);
         case "max_pyjinn_global_instructions" ->
@@ -1028,6 +1349,8 @@ public class PermissionsConfig {
         audit,
         inheritJavaAccess,
         javaAccessRules,
+        inheritEventAccess,
+        eventAccessRules,
         maxInstructions,
         maxGlobalInstructions,
         /* failedClosed= */ false,
@@ -1086,6 +1409,87 @@ public class PermissionsConfig {
     // Validate rule syntax eagerly so mistakes in config.txt are reported immediately on load.
     JavaAccessRules.builder().parse(rules.stream()).build();
     return new ParsedRuleList<>(inherit, List.copyOf(rules));
+  }
+
+  private static ParsedRuleList<EventRule> parseEventAccessArray(
+      String rawPattern, JsonElement val) {
+    if (val == null || !val.isJsonArray()) {
+      throw new IllegalArgumentException(
+          "permissions[" + rawPattern + "] 'event_access' must be a JSON array of strings");
+    }
+    JsonArray array = val.getAsJsonArray();
+    boolean inherit = false;
+    var rules = new ArrayList<EventRule>(array.size());
+    for (int i = 0; i < array.size(); ++i) {
+      JsonElement elem = array.get(i);
+      if (elem == null || !elem.isJsonPrimitive() || !elem.getAsJsonPrimitive().isString()) {
+        throw new IllegalArgumentException(
+            "permissions[" + rawPattern + "] 'event_access' entries must be strings");
+      }
+      String token = elem.getAsString().trim();
+      if (token.isEmpty()) {
+        throw new IllegalArgumentException(
+            "permissions[" + rawPattern + "] 'event_access' contains an empty entry");
+      }
+      if (token.equals(INHERIT_DIRECTIVE)) {
+        if (i != 0) {
+          throw new IllegalArgumentException(
+              "permissions["
+                  + rawPattern
+                  + "] 'inherit' in event_access must be the first element");
+        }
+        inherit = true;
+      } else {
+        rules.add(parseEventRule(rawPattern, token));
+      }
+    }
+    return new ParsedRuleList<>(inherit, List.copyOf(rules));
+  }
+
+  private static EventRule parseEventRule(String rawPattern, String token) {
+    if (token.equals("*")) {
+      return new EventRule(/* allow= */ true, EventMatchKind.ALL, null);
+    }
+
+    final boolean allow;
+    final String target;
+    if (token.startsWith("-")) {
+      allow = false;
+      target = token.substring(1);
+    } else {
+      allow = true;
+      target = token;
+    }
+
+    if (target.isEmpty() || target.equals(INHERIT_DIRECTIVE)) {
+      throw new IllegalArgumentException(
+          "Invalid event_access rule in permissions[" + rawPattern + "]: \"" + token + "\"");
+    }
+    if (target.equals("*")) {
+      return new EventRule(allow, EventMatchKind.ALL, null);
+    }
+    if (target.equals("render_*")) {
+      return new EventRule(allow, EventMatchKind.RENDER_ALL, null);
+    }
+    if (target.equals("render_before_*")) {
+      return new EventRule(allow, EventMatchKind.RENDER_BEFORE_ALL, null);
+    }
+    if (target.equals("render_after_*")) {
+      return new EventRule(allow, EventMatchKind.RENDER_AFTER_ALL, null);
+    }
+
+    String canonical = normalizeEventName(target);
+    if (Minescript.STATIC_EVENT_NAMES.contains(canonical)
+        || EXACT_RENDER_EVENT_RE.matcher(canonical).matches()) {
+      return new EventRule(allow, EventMatchKind.EXACT, canonical);
+    }
+
+    throw new IllegalArgumentException(
+        "Unknown event type in permissions[" + rawPattern + "] event_access: \"" + token + "\"");
+  }
+
+  static String normalizeEventName(String eventName) {
+    return RENDER_ALIAS.equals(eventName) ? RENDER_CANONICAL : eventName;
   }
 
   private static String formatPolicyLabel(List<PermissionEntry> layers) {

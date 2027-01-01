@@ -32,6 +32,7 @@ public abstract class Job implements JobControl {
   public static class SubprocessJob extends Job {
     private final ScriptFunctionRunner scriptFunctionRunner;
     private final JavaAccessPolicy javaAccessPolicy;
+    private final PermissionsConfig.EventAccessPolicy eventAccessPolicy;
     private Thread thread;
     public final ResourceTracker<Object> objects;
     public final ResourceTracker<BlockPack> blockpacks;
@@ -52,10 +53,35 @@ public abstract class Job implements JobControl {
         ScriptFunctionRunner scriptFunctionRunner,
         JavaAccessPolicy javaAccessPolicy,
         Runnable doneCallback) {
+      this(
+          jobId,
+          parentJobId,
+          command,
+          task,
+          config,
+          systemMessageQueue,
+          scriptFunctionRunner,
+          javaAccessPolicy,
+          PermissionsConfig.EventAccessPolicy.allowAll(),
+          doneCallback);
+    }
+
+    public SubprocessJob(
+        int jobId,
+        Optional<Integer> parentJobId,
+        ScriptConfig.BoundCommand command,
+        Task task,
+        Config config,
+        SystemMessageQueue systemMessageQueue,
+        ScriptFunctionRunner scriptFunctionRunner,
+        JavaAccessPolicy javaAccessPolicy,
+        PermissionsConfig.EventAccessPolicy eventAccessPolicy,
+        Runnable doneCallback) {
       super(jobId, parentJobId, command, task, config, systemMessageQueue, null, doneCallback);
 
       this.scriptFunctionRunner = scriptFunctionRunner;
       this.javaAccessPolicy = Objects.requireNonNull(javaAccessPolicy, "javaAccessPolicy");
+      this.eventAccessPolicy = Objects.requireNonNull(eventAccessPolicy, "eventAccessPolicy");
       this.objects = new ResourceTracker<>(Object.class, jobId, config);
       this.blockpacks = new ResourceTracker<>(BlockPack.class, jobId, config);
       this.blockpackers = new ResourceTracker<>(BlockPacker.class, jobId, config);
@@ -63,6 +89,10 @@ public abstract class Job implements JobControl {
 
     public JavaAccessPolicy javaAccessPolicy() {
       return javaAccessPolicy;
+    }
+
+    public PermissionsConfig.EventAccessPolicy eventAccessPolicy() {
+      return eventAccessPolicy;
     }
 
     @Override

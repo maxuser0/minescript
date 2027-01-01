@@ -199,6 +199,11 @@ public class PyjinnScript {
             .permissionsConfig()
             .createJavaAccessPolicyForScript(
                 boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    var eventAccessPolicy =
+        config
+            .permissionsConfig()
+            .createEventAccessPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
     return createJob(
         jobId,
         parentJobId,
@@ -208,6 +213,7 @@ public class PyjinnScript {
         systemMessageQueue,
         nameMappings,
         accessPolicy,
+        eventAccessPolicy,
         autoExit,
         doneCallback);
   }
@@ -221,6 +227,40 @@ public class PyjinnScript {
       SystemMessageQueue systemMessageQueue,
       NameMappings nameMappings,
       JavaAccessPolicy accessPolicy,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
+    String fallbackName =
+        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    var eventAccessPolicy =
+        config
+            .permissionsConfig()
+            .createEventAccessPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
@@ -240,6 +280,7 @@ public class PyjinnScript {
         systemMessageQueue,
         nameMappings,
         accessPolicy,
+        eventAccessPolicy,
         instructionLimitPolicy,
         autoExit,
         doneCallback);
@@ -258,6 +299,13 @@ public class PyjinnScript {
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
+    String fallbackName =
+        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    var eventAccessPolicy =
+        config
+            .permissionsConfig()
+            .createEventAccessPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
     return createJob(
         jobId,
         parentJobId,
@@ -267,6 +315,7 @@ public class PyjinnScript {
         systemMessageQueue,
         nameMappings,
         accessPolicy,
+        eventAccessPolicy,
         PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle),
         autoExit,
         doneCallback);
@@ -281,6 +330,36 @@ public class PyjinnScript {
       SystemMessageQueue systemMessageQueue,
       NameMappings nameMappings,
       JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
+      long maxInstructionsPerCycle,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
+        PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle),
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
       PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
       boolean autoExit,
       Runnable doneCallback)
@@ -292,6 +371,7 @@ public class PyjinnScript {
             config.scriptConfig().pyjinnImportPath(),
             nameMappings,
             accessPolicy,
+            eventAccessPolicy,
             instructionLimitPolicy);
     var job =
         new PyjinnJob(
@@ -314,7 +394,9 @@ public class PyjinnScript {
     return job;
   }
 
-  private record MinescriptModuleHandler(ImmutableList<FilePattern> pyjinnImportPath)
+  private record MinescriptModuleHandler(
+      ImmutableList<FilePattern> pyjinnImportPath,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy)
       implements Script.ModuleHandler {
     @Override
     public void onParseImport(Script.Module module, Script.Import importModules) {
@@ -368,7 +450,7 @@ public class PyjinnScript {
       // extension and dir separators replaced with dots.
       if (module.name().equals("minescript.system.pyj.minescript")) {
         LOGGER.info("Adding built-in functions to Minescript Pyjinn module");
-        module.globals().set("add_event_listener", new AddEventListener());
+        module.globals().set("add_event_listener", new AddEventListener(eventAccessPolicy));
         module.globals().set("remove_event_listener", new RemoveEventListener());
       } else if (module.name().equals("__main__")
           && !(Boolean) module.globals().vars().get("__has_explicit_minescript_import__", false)) {
@@ -382,7 +464,7 @@ public class PyjinnScript {
                     -1,
                     "system.pyj.minescript",
                     List.of(new Script.ImportName("*", Optional.empty()))));
-        module.globals().set("add_event_listener", new AddEventListener());
+        module.globals().set("add_event_listener", new AddEventListener(eventAccessPolicy));
         module.globals().set("remove_event_listener", new RemoveEventListener());
       }
     }
@@ -428,6 +510,26 @@ public class PyjinnScript {
         pyjinnImportPath,
         nameMappings,
         accessPolicy,
+        PermissionsConfig.EventAccessPolicy.allowAll(),
+        maxInstructionsPerCycle);
+  }
+
+  public static Script loadScript(
+      String[] argv,
+      String scriptCode,
+      ImmutableList<FilePattern> pyjinnImportPath,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
+      long maxInstructionsPerCycle)
+      throws Exception {
+    return loadScript(
+        argv,
+        scriptCode,
+        pyjinnImportPath,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
         PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle));
   }
 
@@ -437,6 +539,7 @@ public class PyjinnScript {
       ImmutableList<FilePattern> pyjinnImportPath,
       NameMappings nameMappings,
       JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
       PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy)
       throws Exception {
     final String scriptFilename;
@@ -446,7 +549,9 @@ public class PyjinnScript {
       scriptFilename = argv[0] + ".pyj";
     }
 
-    var moduleHandler = new MinescriptModuleHandler(pyjinnImportPath);
+    var moduleHandler =
+        new MinescriptModuleHandler(
+            pyjinnImportPath, Objects.requireNonNull(eventAccessPolicy, "eventAccessPolicy"));
     var scriptBuilder =
         Script.builder()
             .filename(scriptFilename)
@@ -486,6 +591,16 @@ public class PyjinnScript {
   }
 
   public static class AddEventListener implements Script.Function {
+    private final PermissionsConfig.EventAccessPolicy eventAccessPolicy;
+
+    public AddEventListener() {
+      this(PermissionsConfig.EventAccessPolicy.allowAll());
+    }
+
+    public AddEventListener(PermissionsConfig.EventAccessPolicy eventAccessPolicy) {
+      this.eventAccessPolicy = Objects.requireNonNull(eventAccessPolicy, "eventAccessPolicy");
+    }
+
     @Override
     public Object call(Script.Environment env, Object... params) {
       expectMinParams(params, 2);
@@ -496,22 +611,23 @@ public class PyjinnScript {
                 + params[0].toString());
       }
 
-      // Interprete "render" as a shorthand for "render_after_main".
+      // Interpret "render" as a shorthand for "render_after_main".
       if ("render".equals(eventName)) {
         eventName = "render_after_main";
       }
 
-      if (!Minescript.eventDispatchers.containsKey(eventName)
-          && !Minescript.RENDER_EVENT_NAME_RE.matcher(eventName).matches()) {
+      if (!Minescript.isKnownEventName(eventName)) {
         throw new IllegalArgumentException(
             "Unsupported event type: \"%s\". Must be one of: %s"
                 .formatted(
                     eventName,
-                    Minescript.eventDispatchers.keySet().stream()
+                    Minescript.STATIC_EVENT_NAMES.stream()
                         .map(s -> '"' + s + '"')
                         .sorted()
                         .collect(Collectors.joining(", "))));
       }
+
+      eventAccessPolicy.checkAllowed(eventName);
 
       var kwargs =
           (params.length > 2 && params[2] instanceof Script.KeywordArgs ka)

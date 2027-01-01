@@ -777,6 +777,7 @@ public class Minescript {
               systemMessageQueue,
               mappingsLoader.get(),
               parentJob.javaAccessPolicy(),
+              parentJob.eventAccessPolicy(),
               /* autoExit= */ false,
               () -> finishJob(jobId, /* nextCommand= */ List.of()));
       jobMap.put(scriptJob.jobId(), scriptJob);
@@ -826,6 +827,11 @@ public class Minescript {
               .permissionsConfig()
               .createJavaAccessPolicyForScript(
                   command.scriptPath(), fallbackName, systemMessageQueue);
+      var eventAccessPolicy =
+          config
+              .permissionsConfig()
+              .createEventAccessPolicyForScript(
+                  command.scriptPath(), fallbackName, systemMessageQueue);
       var job =
           new Job.SubprocessJob(
               jobId,
@@ -836,6 +842,7 @@ public class Minescript {
               systemMessageQueue,
               Minescript::processScriptFunction,
               accessPolicy,
+              eventAccessPolicy,
               () -> finishJob(jobId, nextCommand));
       var undo = new UndoableActionBlockPack(job.jobId(), command.command());
       jobUndoMap.put(job.jobId(), undo);
@@ -881,6 +888,7 @@ public class Minescript {
               systemMessageQueue,
               Minescript::processScriptFunction,
               JavaAccessPolicy.allowAll(),
+              PermissionsConfig.EventAccessPolicy.allowAll(),
               () -> finishJob(jobId, Collections.emptyList()));
       jobMap.put(undoJob.jobId(), undoJob);
       undoJob.start();
@@ -941,6 +949,11 @@ public class Minescript {
             .permissionsConfig()
             .createJavaAccessPolicyForScript(
                 /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
+    var eventAccessPolicy =
+        config
+            .permissionsConfig()
+            .createEventAccessPolicyForScript(
+                /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
     var instructionLimitPolicy =
         config
             .permissionsConfig()
@@ -952,6 +965,7 @@ public class Minescript {
         config.scriptConfig().pyjinnImportPath(),
         mappingsLoader.get(),
         accessPolicy,
+        eventAccessPolicy,
         instructionLimitPolicy);
   }
 
@@ -2264,9 +2278,19 @@ public class Minescript {
     eventDispatchers.put("clientbound_packet", clientboundPacketListeners);
   }
 
+  static final ImmutableSet<String> STATIC_EVENT_NAMES =
+      ImmutableSet.copyOf(eventDispatchers.keySet());
+
   // Pattern for event names before/after render passes, e.g:
   // "clear", "sky", "main", "particles", "clouds", "weather", "late_debug"
   static Pattern RENDER_EVENT_NAME_RE = Pattern.compile("render_(before|after)_.*");
+
+  /** Returns true if {@code eventName} is a supported static or render event name. */
+  static boolean isKnownEventName(String eventName) {
+    return eventName != null
+        && (STATIC_EVENT_NAMES.contains(eventName)
+            || RENDER_EVENT_NAME_RE.matcher(eventName).matches());
+  }
 
   /** Returns the event dispatcher for the given event name, or {@code null}. */
   static EventDispatcher getDispatcherForEventName(String eventName) throws Exception {
@@ -2661,6 +2685,12 @@ public class Minescript {
   static void registerEventListener(
       JobControl job, long funcCallId, String eventName, Map<String, Object> listenerArgs)
       throws Exception {
+    if (!isKnownEventName(eventName)) {
+      throw new IllegalArgumentException("No event named '%s'".formatted(eventName));
+    }
+    if (job instanceof Job.SubprocessJob subprocessJob) {
+      subprocessJob.eventAccessPolicy().checkAllowed(eventName);
+    }
     var jobOpId = new JobOperationId(job.jobId(), funcCallId);
     var eventDispatcher = getDispatcherForEventName(eventName);
     if (eventDispatcher.containsKey(jobOpId)) {

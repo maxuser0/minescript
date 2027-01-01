@@ -66,6 +66,25 @@ class ScriptExceptionHandler {
   }
 
   /**
+   * Reports a deduplicated audit-mode event access denial to the user chat and {@code latest.log}
+   * with a ready-to-copy event rule for {@code config.txt}.
+   */
+  public static void reportEventAccessAudit(
+      SystemMessageQueue systemMessageQueue,
+      String scriptName,
+      String policyLabel,
+      String eventName) {
+    String message =
+        "[event_access audit] %s (%s): would deny event '%s' — to allow in config.txt: \"%s\""
+            .formatted(scriptName, policyLabel, eventName, eventName);
+    if (systemMessageQueue != null) {
+      systemMessageQueue.logUserInfo("{}", message);
+    } else {
+      LOGGER.warn("{}", message);
+    }
+  }
+
+  /**
    * Reports a new peak audit-mode instruction limit exceedance to the user chat and {@code
    * latest.log} with a ready-to-copy {@code max_pyjinn_global_instructions} or {@code
    * max_pyjinn_instructions_per_cycle} setting for {@code config.txt}.
