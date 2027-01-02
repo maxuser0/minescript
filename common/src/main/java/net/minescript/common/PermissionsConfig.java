@@ -9,8 +9,11 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -33,6 +36,7 @@ import org.pyjinn.interpreter.JavaAccessDeniedHandler;
 import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.JavaAccessRules;
 import org.pyjinn.interpreter.Script;
+import org.pyjinn.interpreter.TimeLimitHandler;
 
 /**
  * Manages unified per-script permissions loaded from {@code permissions[<pattern>] = { ... }}
@@ -62,6 +66,7 @@ public class PermissionsConfig {
   private static final Pattern EXACT_RENDER_EVENT_RE =
       Pattern.compile("render_(before|after)_[^\\s*]+");
   private static final boolean IS_CASE_INSENSITIVE_OS = isCaseInsensitiveOs();
+  private static final BigDecimal MAX_TIME_LIMIT_MILLIS = BigDecimal.valueOf(Long.MAX_VALUE, 6);
 
   private static final JavaAccessRules FAIL_CLOSED_JAVA_RULES =
       JavaAccessRules.builder().denyAll().onDeniedThrowOutOfScript().build();
@@ -246,6 +251,10 @@ public class PermissionsConfig {
     private final List<EventRule> eventAccessRules;
     private final Long maxPyjinnInstructionsPerCycle;
     private final Long maxPyjinnGlobalInstructions;
+    private final boolean hasMaxPyjinnTimePerCycle;
+    private final Duration maxPyjinnTimePerCycle;
+    private final boolean hasMaxPyjinnGlobalTime;
+    private final Duration maxPyjinnGlobalTime;
     private final boolean failedClosed;
     private final String errorMessage;
 
@@ -259,6 +268,10 @@ public class PermissionsConfig {
         List<EventRule> eventAccessRules,
         Long maxPyjinnInstructionsPerCycle,
         Long maxPyjinnGlobalInstructions,
+        boolean hasMaxPyjinnTimePerCycle,
+        Duration maxPyjinnTimePerCycle,
+        boolean hasMaxPyjinnGlobalTime,
+        Duration maxPyjinnGlobalTime,
         boolean failedClosed,
         String errorMessage) {
       this.pattern = pattern;
@@ -270,6 +283,10 @@ public class PermissionsConfig {
       this.eventAccessRules = eventAccessRules == null ? null : List.copyOf(eventAccessRules);
       this.maxPyjinnInstructionsPerCycle = maxPyjinnInstructionsPerCycle;
       this.maxPyjinnGlobalInstructions = maxPyjinnGlobalInstructions;
+      this.hasMaxPyjinnTimePerCycle = hasMaxPyjinnTimePerCycle;
+      this.maxPyjinnTimePerCycle = maxPyjinnTimePerCycle;
+      this.hasMaxPyjinnGlobalTime = hasMaxPyjinnGlobalTime;
+      this.maxPyjinnGlobalTime = maxPyjinnGlobalTime;
       this.failedClosed = failedClosed;
       this.errorMessage = errorMessage;
     }
@@ -318,6 +335,22 @@ public class PermissionsConfig {
       return maxPyjinnGlobalInstructions;
     }
 
+    public boolean hasMaxPyjinnTimePerCycle() {
+      return hasMaxPyjinnTimePerCycle;
+    }
+
+    public Duration maxPyjinnTimePerCycle() {
+      return maxPyjinnTimePerCycle;
+    }
+
+    public boolean hasMaxPyjinnGlobalTime() {
+      return hasMaxPyjinnGlobalTime;
+    }
+
+    public Duration maxPyjinnGlobalTime() {
+      return maxPyjinnGlobalTime;
+    }
+
     public boolean failedClosed() {
       return failedClosed;
     }
@@ -337,6 +370,10 @@ public class PermissionsConfig {
           /* eventAccessRules= */ null,
           /* maxPyjinnInstructionsPerCycle= */ null,
           /* maxPyjinnGlobalInstructions= */ null,
+          /* hasMaxPyjinnTimePerCycle= */ false,
+          /* maxPyjinnTimePerCycle= */ null,
+          /* hasMaxPyjinnGlobalTime= */ false,
+          /* maxPyjinnGlobalTime= */ null,
           /* failedClosed= */ true,
           error);
     }
@@ -559,6 +596,8 @@ public class PermissionsConfig {
     private final SystemMessageQueue systemMessageQueue;
     private final AtomicLong peakExceededCycleInstructions = new AtomicLong(0);
     private final AtomicLong peakExceededGlobalInstructions = new AtomicLong(0);
+    private final ThreadLocal<Boolean> suppressPerCallbackAudit =
+        ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     InstructionLimitPolicy(
         String scriptName,
@@ -648,13 +687,27 @@ public class PermissionsConfig {
       }
     }
 
-    private void onExecutionCycleComplete(Script.ExecutionCycle cycle) {
-      if (!cycle.limitExceeded()) {
+    boolean setSuppressPerCallbackAudit(boolean suppress) {
+      boolean prev = suppressPerCallbackAudit.get();
+      suppressPerCallbackAudit.set(suppress);
+      return prev;
+    }
+
+    void onExecutionCycleComplete(Script.ExecutionCycle cycle) {
+      if (!cycle.instructionLimitExceeded()) {
         return;
       }
-      boolean isGlobal = cycle.isGlobal();
+      if (!cycle.isGlobal() && suppressPerCallbackAudit.get()) {
+        return;
+      }
+      recordExceededCycle(cycle.isGlobal(), cycle.instructionsExecuted(), cycle.instructionLimit());
+    }
+
+    void recordExceededCycle(boolean isGlobal, long count, long instructionLimit) {
+      if (!audit) {
+        return;
+      }
       AtomicLong peak = isGlobal ? peakExceededGlobalInstructions : peakExceededCycleInstructions;
-      long count = cycle.instructionsExecuted();
       long prev;
       do {
         prev = peak.get();
@@ -668,7 +721,285 @@ public class PermissionsConfig {
           isGlobal ? globalPolicyLabel : policyLabel,
           isGlobal,
           count,
-          cycle.instructionLimit());
+          instructionLimit);
+    }
+  }
+
+  /** Resolved Pyjinn wall-clock time limit policy for a specific script invocation. */
+  public record ResolvedTimeLimit(
+      String policyLabel,
+      String globalPolicyLabel,
+      Duration maxTimePerCycle,
+      boolean hasMaxGlobalTime,
+      Duration maxGlobalTime,
+      boolean audit,
+      boolean failedClosed) {
+
+    public static final ResolvedTimeLimit UNLIMITED =
+        new ResolvedTimeLimit(
+            "<unrestricted>",
+            "<unrestricted>",
+            Script.UNLIMITED_TIME,
+            false,
+            Script.UNLIMITED_TIME,
+            false,
+            false);
+
+    public Duration effectiveMaxGlobalTime() {
+      return hasMaxGlobalTime ? maxGlobalTime : maxTimePerCycle;
+    }
+
+    public TimeLimitPolicy createPolicyForScript(
+        String scriptName, SystemMessageQueue systemMessageQueue) {
+      if (maxTimePerCycle == Script.UNLIMITED_TIME
+          && effectiveMaxGlobalTime() == Script.UNLIMITED_TIME
+          && !failedClosed) {
+        return TimeLimitPolicy.unlimited();
+      }
+      return new TimeLimitPolicy(
+          scriptName,
+          policyLabel,
+          globalPolicyLabel,
+          maxTimePerCycle,
+          hasMaxGlobalTime,
+          maxGlobalTime,
+          audit && !failedClosed,
+          failedClosed,
+          systemMessageQueue);
+    }
+  }
+
+  /**
+   * Per-script policy configuring {@link Script.Builder#maxTimePerCycle(Duration)} and {@link
+   * Script.Builder#maxGlobalTime(Duration)} and, when {@code audit} is enabled, non-enforcing peak
+   * duration reporting via {@link TimeLimitHandler#continueExecution()} and {@link
+   * Script.Builder#onExecutionCycleComplete(Consumer)}.
+   */
+  public static final class TimeLimitPolicy {
+    private static final TimeLimitPolicy UNLIMITED =
+        new TimeLimitPolicy(
+            "<script>",
+            "<unrestricted>",
+            "<unrestricted>",
+            Script.UNLIMITED_TIME,
+            false,
+            Script.UNLIMITED_TIME,
+            false,
+            false,
+            null);
+
+    private final String scriptName;
+    private final String policyLabel;
+    private final String globalPolicyLabel;
+    private final Duration maxTimePerCycle;
+    private final boolean hasMaxGlobalTime;
+    private final Duration maxGlobalTime;
+    private final boolean audit;
+    private final boolean failedClosed;
+    private final SystemMessageQueue systemMessageQueue;
+    private final AtomicLong peakExceededCycleNanos = new AtomicLong(-1L);
+    private final AtomicLong peakExceededGlobalNanos = new AtomicLong(-1L);
+    private final ThreadLocal<Boolean> suppressPerCallbackAudit =
+        ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    TimeLimitPolicy(
+        String scriptName,
+        String policyLabel,
+        String globalPolicyLabel,
+        Duration maxTimePerCycle,
+        boolean hasMaxGlobalTime,
+        Duration maxGlobalTime,
+        boolean audit,
+        boolean failedClosed,
+        SystemMessageQueue systemMessageQueue) {
+      this.scriptName = Objects.requireNonNull(scriptName, "scriptName");
+      this.policyLabel = Objects.requireNonNull(policyLabel, "policyLabel");
+      this.globalPolicyLabel = Objects.requireNonNull(globalPolicyLabel, "globalPolicyLabel");
+      this.maxTimePerCycle = maxTimePerCycle;
+      this.hasMaxGlobalTime = hasMaxGlobalTime;
+      this.maxGlobalTime = maxGlobalTime;
+      Duration effectiveGlobal = hasMaxGlobalTime ? maxGlobalTime : maxTimePerCycle;
+      this.audit =
+          audit
+              && !failedClosed
+              && (maxTimePerCycle != Script.UNLIMITED_TIME
+                  || effectiveGlobal != Script.UNLIMITED_TIME);
+      this.failedClosed = failedClosed;
+      this.systemMessageQueue = systemMessageQueue;
+    }
+
+    public static TimeLimitPolicy unlimited() {
+      return UNLIMITED;
+    }
+
+    public static TimeLimitPolicy enforcing(Duration maxTimePerCycle) {
+      if (maxTimePerCycle == Script.UNLIMITED_TIME) {
+        return UNLIMITED;
+      }
+      return new TimeLimitPolicy(
+          "<script>",
+          "<explicit>",
+          "<explicit>",
+          maxTimePerCycle,
+          false,
+          Script.UNLIMITED_TIME,
+          false,
+          false,
+          null);
+    }
+
+    public static TimeLimitPolicy enforcing(Duration maxTimePerCycle, Duration maxGlobalTime) {
+      if (maxTimePerCycle == Script.UNLIMITED_TIME && maxGlobalTime == Script.UNLIMITED_TIME) {
+        return UNLIMITED;
+      }
+      return new TimeLimitPolicy(
+          "<script>",
+          "<explicit>",
+          "<explicit>",
+          maxTimePerCycle,
+          true,
+          maxGlobalTime,
+          false,
+          false,
+          null);
+    }
+
+    public String scriptName() {
+      return scriptName;
+    }
+
+    public String policyLabel() {
+      return policyLabel;
+    }
+
+    public String globalPolicyLabel() {
+      return globalPolicyLabel;
+    }
+
+    public Duration maxTimePerCycle() {
+      return maxTimePerCycle;
+    }
+
+    public Duration effectiveMaxGlobalTime() {
+      return hasMaxGlobalTime ? maxGlobalTime : maxTimePerCycle;
+    }
+
+    public boolean audit() {
+      return audit;
+    }
+
+    public boolean failedClosed() {
+      return failedClosed;
+    }
+
+    /** Returns the highest non-global cycle duration exceeding the limit so far, or ZERO. */
+    public Duration peakExceededTime() {
+      long nanos = peakExceededCycleNanos.get();
+      return nanos < 0 ? Duration.ZERO : Duration.ofNanos(nanos);
+    }
+
+    /** Returns the highest global-statement duration exceeding the limit so far, or ZERO. */
+    public Duration peakExceededGlobalTime() {
+      long nanos = peakExceededGlobalNanos.get();
+      return nanos < 0 ? Duration.ZERO : Duration.ofNanos(nanos);
+    }
+
+    /** Configures the given {@link Script.Builder} with this wall-time limit policy. */
+    public void applyTo(Script.Builder builder) {
+      builder.maxTimePerCycle(maxTimePerCycle);
+      if (hasMaxGlobalTime) {
+        builder.maxGlobalTime(maxGlobalTime);
+      }
+      if (audit) {
+        builder
+            .timeLimitHandler(TimeLimitHandler.continueExecution())
+            .onExecutionCycleComplete(this::onExecutionCycleComplete);
+      }
+    }
+
+    boolean setSuppressPerCallbackAudit(boolean suppress) {
+      boolean prev = suppressPerCallbackAudit.get();
+      suppressPerCallbackAudit.set(suppress);
+      return prev;
+    }
+
+    void onExecutionCycleComplete(Script.ExecutionCycle cycle) {
+      if (!cycle.timeLimitExceeded()) {
+        return;
+      }
+      if (!cycle.isGlobal() && suppressPerCallbackAudit.get()) {
+        return;
+      }
+      recordExceededCycle(cycle.isGlobal(), cycle.elapsedTime(), cycle.timeLimit());
+    }
+
+    void recordExceededCycle(boolean isGlobal, Duration elapsedTime, Duration timeLimit) {
+      if (!audit || elapsedTime == null || timeLimit == null) {
+        return;
+      }
+      AtomicLong peak = isGlobal ? peakExceededGlobalNanos : peakExceededCycleNanos;
+      long elapsedNanos = elapsedTime.toNanos();
+      long prev;
+      do {
+        prev = peak.get();
+        if (elapsedNanos <= prev) {
+          return;
+        }
+      } while (!peak.compareAndSet(prev, elapsedNanos));
+      ScriptExceptionHandler.reportTimeLimitAudit(
+          systemMessageQueue,
+          scriptName,
+          isGlobal ? globalPolicyLabel : policyLabel,
+          isGlobal,
+          elapsedTime,
+          timeLimit);
+    }
+  }
+
+  /**
+   * Configures the given {@link Script.Builder} with both instruction and wall-time limit policies,
+   * composing their audit-mode {@code onExecutionCycleComplete} callbacks so neither clobbers the
+   * other.
+   */
+  public static void applyExecutionLimits(
+      Script.Builder builder,
+      InstructionLimitPolicy instructionLimitPolicy,
+      TimeLimitPolicy timeLimitPolicy) {
+    Objects.requireNonNull(builder, "builder");
+    Objects.requireNonNull(instructionLimitPolicy, "instructionLimitPolicy");
+    Objects.requireNonNull(timeLimitPolicy, "timeLimitPolicy");
+
+    builder.maxInstructionsPerCycle(instructionLimitPolicy.maxInstructionsPerCycle);
+    if (instructionLimitPolicy.maxGlobalInstructions != null) {
+      builder.maxGlobalInstructions(instructionLimitPolicy.maxGlobalInstructions);
+    }
+    if (instructionLimitPolicy.audit()) {
+      builder.instructionLimitHandler(InstructionLimitHandler.continueExecution());
+    }
+
+    // When both policies failed closed from the same malformed permissions[...] entry,
+    // instructionLimitPolicy already blocks execution at 0 instructions (exit code 2),
+    // so avoid arming a 0ms time limit that would preempt it with TimeLimitExceededException.
+    if (!(instructionLimitPolicy.failedClosed() && timeLimitPolicy.failedClosed())) {
+      builder.maxTimePerCycle(timeLimitPolicy.maxTimePerCycle);
+      if (timeLimitPolicy.hasMaxGlobalTime) {
+        builder.maxGlobalTime(timeLimitPolicy.maxGlobalTime);
+      }
+      if (timeLimitPolicy.audit()) {
+        builder.timeLimitHandler(TimeLimitHandler.continueExecution());
+      }
+    }
+
+    Consumer<Script.ExecutionCycle> cycleHandler = null;
+    if (instructionLimitPolicy.audit()) {
+      cycleHandler = instructionLimitPolicy::onExecutionCycleComplete;
+    }
+    if (timeLimitPolicy.audit()) {
+      Consumer<Script.ExecutionCycle> timeHandler = timeLimitPolicy::onExecutionCycleComplete;
+      cycleHandler = cycleHandler == null ? timeHandler : cycleHandler.andThen(timeHandler);
+    }
+    if (cycleHandler != null) {
+      builder.onExecutionCycleComplete(cycleHandler);
     }
   }
 
@@ -774,6 +1105,10 @@ public class PermissionsConfig {
               /* eventAccessRules= */ null,
               /* maxPyjinnInstructionsPerCycle= */ null,
               /* maxPyjinnGlobalInstructions= */ null,
+              /* hasMaxPyjinnTimePerCycle= */ false,
+              /* maxPyjinnTimePerCycle= */ null,
+              /* hasMaxPyjinnGlobalTime= */ false,
+              /* maxPyjinnGlobalTime= */ null,
               /* failedClosed= */ true,
               e.getMessage()));
       throw e;
@@ -1178,6 +1513,137 @@ public class PermissionsConfig {
     return resolveInstructionLimit(scriptPath, fallbackName).effectiveMaxGlobalInstructions();
   }
 
+  /**
+   * Resolves the effective {@link ResolvedTimeLimit} for the given script by walking matching
+   * {@code permissions[...]} entries from most specific to least specific.
+   */
+  public synchronized ResolvedTimeLimit resolveTimeLimit(Path scriptPath, String fallbackName) {
+    List<PermissionEntry> chain = matchingEntries(scriptPath, fallbackName);
+    if (chain.isEmpty()) {
+      return ResolvedTimeLimit.UNLIMITED;
+    }
+
+    Boolean resolvedAudit = null;
+    for (PermissionEntry entry : chain) {
+      if (entry.failedClosed()) {
+        break;
+      }
+      if (entry.audit() != null) {
+        resolvedAudit = entry.audit();
+        break;
+      }
+    }
+
+    boolean hasResolvedCycleTime = false;
+    Duration resolvedCycleTime = Script.UNLIMITED_TIME;
+    String cycleLabel = "<unrestricted>";
+    for (PermissionEntry entry : chain) {
+      if (entry.failedClosed()) {
+        String label =
+            "permissions[%s] (%s)".formatted(entry.rawPattern(), entry.errorMessage());
+        return new ResolvedTimeLimit(
+            label,
+            label,
+            Duration.ZERO,
+            /* hasMaxGlobalTime= */ true,
+            Duration.ZERO,
+            /* audit= */ false,
+            /* failedClosed= */ true);
+      }
+      if (entry.hasMaxPyjinnTimePerCycle()) {
+        hasResolvedCycleTime = true;
+        resolvedCycleTime = entry.maxPyjinnTimePerCycle();
+        cycleLabel = "permissions[" + entry.rawPattern() + "]";
+        break;
+      }
+    }
+
+    boolean hasResolvedGlobalTime = false;
+    Duration resolvedGlobalTime = Script.UNLIMITED_TIME;
+    String globalLabel = null;
+    for (PermissionEntry entry : chain) {
+      if (entry.failedClosed()) {
+        String label =
+            "permissions[%s] (%s)".formatted(entry.rawPattern(), entry.errorMessage());
+        return new ResolvedTimeLimit(
+            label,
+            label,
+            Duration.ZERO,
+            /* hasMaxGlobalTime= */ true,
+            Duration.ZERO,
+            /* audit= */ false,
+            /* failedClosed= */ true);
+      }
+      if (entry.hasMaxPyjinnGlobalTime()) {
+        hasResolvedGlobalTime = true;
+        resolvedGlobalTime = entry.maxPyjinnGlobalTime();
+        globalLabel = "permissions[" + entry.rawPattern() + "]";
+        break;
+      }
+    }
+
+    if (!hasResolvedCycleTime && !hasResolvedGlobalTime) {
+      return ResolvedTimeLimit.UNLIMITED;
+    }
+
+    Duration effectiveCycleTime =
+        hasResolvedCycleTime ? resolvedCycleTime : Script.UNLIMITED_TIME;
+    Duration effectiveGlobalTime =
+        hasResolvedGlobalTime ? resolvedGlobalTime : effectiveCycleTime;
+    boolean effectiveAudit =
+        resolvedAudit != null
+            && resolvedAudit
+            && (effectiveCycleTime != Script.UNLIMITED_TIME
+                || effectiveGlobalTime != Script.UNLIMITED_TIME);
+    String effectiveGlobalLabel = globalLabel != null ? globalLabel : cycleLabel;
+    return new ResolvedTimeLimit(
+        cycleLabel,
+        effectiveGlobalLabel,
+        effectiveCycleTime,
+        hasResolvedGlobalTime,
+        resolvedGlobalTime,
+        effectiveAudit,
+        /* failedClosed= */ false);
+  }
+
+  /** Convenience helper resolving and instantiating a per-script {@link TimeLimitPolicy}. */
+  public TimeLimitPolicy createTimeLimitPolicyForScript(
+      Path scriptPath, String fallbackName, SystemMessageQueue systemMessageQueue) {
+    String displayName = resolveScriptId(scriptPath, fallbackName);
+    ResolvedTimeLimit resolved = resolveTimeLimit(scriptPath, fallbackName);
+    if (resolved.failedClosed()) {
+      String message =
+          ("Time limit policy failed closed for '%s': %s (check config.txt and logs/latest.log)")
+              .formatted(displayName, resolved.policyLabel());
+      if (systemMessageQueue != null) {
+        systemMessageQueue.logUserError("{}", message);
+      } else {
+        LOGGER.error("{}", message);
+      }
+    }
+    return resolved.createPolicyForScript(displayName, systemMessageQueue);
+  }
+
+  /**
+   * Resolves {@code max_pyjinn_milliseconds_per_cycle} for the given script by walking matching
+   * {@code permissions[...]} entries from most specific to least specific.
+   *
+   * <p>Returns {@link Duration#ZERO} if a matching entry failed closed before a valid limit was
+   * found, or {@link Script#UNLIMITED_TIME} ({@code null}) if no matching entry specifies a limit.
+   */
+  public synchronized Duration resolveMaxPyjinnTimePerCycle(Path scriptPath, String fallbackName) {
+    return resolveTimeLimit(scriptPath, fallbackName).maxTimePerCycle();
+  }
+
+  /**
+   * Resolves {@code max_pyjinn_global_milliseconds} for the given script by walking matching {@code
+   * permissions[...]} entries from most specific to least specific, falling back to {@code
+   * max_pyjinn_milliseconds_per_cycle} when not explicitly configured.
+   */
+  public synchronized Duration resolveMaxPyjinnGlobalTime(Path scriptPath, String fallbackName) {
+    return resolveTimeLimit(scriptPath, fallbackName).effectiveMaxGlobalTime();
+  }
+
   private List<PermissionEntry> matchingEntries(Path scriptPath, String fallbackName) {
     if (entriesByKey.isEmpty()) {
       return List.of();
@@ -1311,6 +1777,10 @@ public class PermissionsConfig {
     List<EventRule> eventAccessRules = null;
     Long maxInstructions = null;
     Long maxGlobalInstructions = null;
+    boolean hasMaxTimePerCycle = false;
+    Duration maxTimePerCycle = null;
+    boolean hasMaxGlobalTime = false;
+    Duration maxGlobalTime = null;
 
     for (var field : obj.entrySet()) {
       String key = field.getKey();
@@ -1337,6 +1807,14 @@ public class PermissionsConfig {
             maxInstructions = parseInstructionLimit(pattern.rawPattern(), key, val);
         case "max_pyjinn_global_instructions" ->
             maxGlobalInstructions = parseInstructionLimit(pattern.rawPattern(), key, val);
+        case "max_pyjinn_milliseconds_per_cycle" -> {
+          hasMaxTimePerCycle = true;
+          maxTimePerCycle = parseTimeLimitMillis(pattern.rawPattern(), key, val);
+        }
+        case "max_pyjinn_global_milliseconds" -> {
+          hasMaxGlobalTime = true;
+          maxGlobalTime = parseTimeLimitMillis(pattern.rawPattern(), key, val);
+        }
         default ->
             throw new IllegalArgumentException(
                 "Unknown field in permissions[" + pattern.rawPattern() + "]: \"" + key + "\"");
@@ -1353,8 +1831,61 @@ public class PermissionsConfig {
         eventAccessRules,
         maxInstructions,
         maxGlobalInstructions,
+        hasMaxTimePerCycle,
+        maxTimePerCycle,
+        hasMaxGlobalTime,
+        maxGlobalTime,
         /* failedClosed= */ false,
         /* errorMessage= */ null);
+  }
+
+  private static Duration parseTimeLimitMillis(
+      String rawPattern, String fieldName, JsonElement val) {
+    if (val == null || val.isJsonNull()) {
+      return Script.UNLIMITED_TIME;
+    }
+    if (!val.isJsonPrimitive() || !val.getAsJsonPrimitive().isNumber()) {
+      throw new IllegalArgumentException(
+          "permissions["
+              + rawPattern
+              + "] '"
+              + fieldName
+              + "' must be a non-negative number or null");
+    }
+    String raw = val.getAsJsonPrimitive().getAsString();
+    final BigDecimal millis;
+    try {
+      millis = new BigDecimal(raw);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(
+          "permissions["
+              + rawPattern
+              + "] '"
+              + fieldName
+              + "' must be a non-negative number or null, got: "
+              + raw);
+    }
+    if (millis.signum() < 0) {
+      throw new IllegalArgumentException(
+          "permissions[" + rawPattern + "] '" + fieldName + "' must be >= 0 or null, got: " + raw);
+    }
+    if (millis.signum() == 0) {
+      return Duration.ZERO;
+    }
+    if (millis.compareTo(MAX_TIME_LIMIT_MILLIS) > 0) {
+      throw new IllegalArgumentException(
+          "permissions["
+              + rawPattern
+              + "] '"
+              + fieldName
+              + "' exceeds maximum supported duration: "
+              + raw);
+    }
+    long nanos = millis.movePointRight(6).setScale(0, RoundingMode.HALF_UP).longValueExact();
+    if (nanos == 0L) {
+      nanos = 1L;
+    }
+    return Duration.ofNanos(nanos);
   }
 
   private static long parseInstructionLimit(String rawPattern, String fieldName, JsonElement val) {

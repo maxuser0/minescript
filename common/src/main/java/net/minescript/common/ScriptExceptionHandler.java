@@ -4,6 +4,9 @@
 package net.minescript.common;
 
 import java.lang.reflect.InvocationTargetException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Duration;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.pyjinn.interpreter.InstructionLimitExceededException;
@@ -11,6 +14,7 @@ import org.pyjinn.interpreter.JavaAccessDeniedException;
 import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.PyjException;
 import org.pyjinn.interpreter.Script;
+import org.pyjinn.interpreter.TimeLimitExceededException;
 
 class ScriptExceptionHandler {
   private static final Logger LOGGER = LogManager.getLogger();
@@ -117,6 +121,60 @@ class ScriptExceptionHandler {
     }
   }
 
+  /**
+   * Reports a new peak audit-mode wall-time limit exceedance to the user chat and {@code
+   * latest.log} with a ready-to-copy {@code max_pyjinn_global_milliseconds} or {@code
+   * max_pyjinn_milliseconds_per_cycle} setting for {@code config.txt}.
+   */
+  public static void reportTimeLimitAudit(
+      SystemMessageQueue systemMessageQueue,
+      String scriptName,
+      String policyLabel,
+      boolean isGlobal,
+      Duration elapsedTime,
+      Duration timeLimit) {
+    String fieldName =
+        isGlobal ? "max_pyjinn_global_milliseconds" : "max_pyjinn_milliseconds_per_cycle";
+    String scope = isGlobal ? "global execution took" : "cycle took";
+    String elapsedMs = formatElapsedMilliseconds(elapsedTime);
+    String limitMs = formatConfiguredMilliseconds(timeLimit);
+    String message =
+        ("[%s audit] %s (%s): %s %s ms (limit %s ms) — to allow in config.txt: \"%s\": %s")
+            .formatted(
+                fieldName,
+                scriptName,
+                policyLabel,
+                scope,
+                elapsedMs,
+                limitMs,
+                fieldName,
+                elapsedMs);
+    if (systemMessageQueue != null) {
+      systemMessageQueue.logUserInfo("{}", message);
+    } else {
+      LOGGER.warn("{}", message);
+    }
+  }
+
+  private static String formatElapsedMilliseconds(Duration duration) {
+    long nanos = Math.max(0L, duration.toNanos());
+    if (nanos == 0L) {
+      return "0";
+    }
+    return BigDecimal.valueOf(nanos, 6)
+        .setScale(3, RoundingMode.CEILING)
+        .stripTrailingZeros()
+        .toPlainString();
+  }
+
+  private static String formatConfiguredMilliseconds(Duration duration) {
+    long nanos = Math.max(0L, duration.toNanos());
+    if (nanos == 0L) {
+      return "0";
+    }
+    return BigDecimal.valueOf(nanos, 6).stripTrailingZeros().toPlainString();
+  }
+
   /** Returns true if {@code t} is or wraps a {@link JavaAccessDeniedException}. */
   static boolean containsJavaAccessDenied(Throwable t) {
     return findJavaAccessDenied(t) != null;
@@ -137,6 +195,16 @@ class ScriptExceptionHandler {
    */
   static InstructionLimitExceededException findInstructionLimitExceeded(Throwable t) {
     return findCause(t, InstructionLimitExceededException.class);
+  }
+
+  /** Returns true if {@code t} is or wraps a {@link TimeLimitExceededException}. */
+  static boolean containsTimeLimitExceeded(Throwable t) {
+    return findTimeLimitExceeded(t) != null;
+  }
+
+  /** Unwraps and returns the first {@link TimeLimitExceededException} in {@code t}, or null. */
+  static TimeLimitExceededException findTimeLimitExceeded(Throwable t) {
+    return findCause(t, TimeLimitExceededException.class);
   }
 
   private static <T extends Throwable> T findCause(Throwable t, Class<T> targetType) {

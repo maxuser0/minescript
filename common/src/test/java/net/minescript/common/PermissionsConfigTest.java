@@ -9,6 +9,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -688,5 +689,166 @@ public class PermissionsConfigTest {
         configFile, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 2000));
     assertTrue(config.load());
     assertTrue(config.loadErrors().isEmpty());
+  }
+
+  @Test
+  public void parsesAndResolvesPyjinnTimeLimitsWithPerFieldFallbackAndFailClosed(
+      @TempDir Path tempDir) throws Exception {
+    var config =
+        loadConfig(
+            tempDir,
+            """
+            permissions[**] = {
+              "max_pyjinn_global_milliseconds": 500,
+              "max_pyjinn_milliseconds_per_cycle": 12.5
+            }
+            permissions[sub/**] = {
+              "max_pyjinn_milliseconds_per_cycle": 0.5
+            }
+            permissions[sub/unlimited_global.pyj] = {
+              "max_pyjinn_global_milliseconds": null
+            }
+            permissions[sub/unlimited_all.pyj] = {
+              "max_pyjinn_global_milliseconds": null,
+              "max_pyjinn_milliseconds_per_cycle": null
+            }
+            permissions[sub/zero.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": 0,
+              "max_pyjinn_global_milliseconds": 0.0
+            }
+            permissions[sub/tiny.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": 0.0000001,
+              "max_pyjinn_global_milliseconds": 1.5e2
+            }
+            permissions[cycle_only/*] = {
+              "max_pyjinn_milliseconds_per_cycle": 25
+            }
+            permissions[bad_neg.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": -1
+            }
+            permissions[bad_neg_float.pyj] = {
+              "max_pyjinn_global_milliseconds": -0.1
+            }
+            permissions[bad_str.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": "10ms"
+            }
+            permissions[bad_bool.pyj] = {
+              "max_pyjinn_global_milliseconds": true
+            }
+            permissions[bad_overflow.pyj] = {
+              "max_pyjinn_global_milliseconds": 1e20
+            }
+            """);
+
+    assertEquals(5, config.loadErrors().size(), () -> "Errors: " + config.loadErrors());
+
+    var perms = config.permissionsConfig();
+
+    // Top-level script inherits both from [**].
+    assertEquals(
+        Duration.ofNanos(12_500_000L),
+        config.maxPyjinnTimePerCycle(tempDir.resolve("a.pyj"), "a.pyj"));
+    assertEquals(
+        Duration.ofMillis(500), config.maxPyjinnGlobalTime(tempDir.resolve("a.pyj"), "a.pyj"));
+
+    // Per-field fallback: sub/a.pyj overrides per-cycle to 0.5ms and inherits global 500ms from **.
+    assertEquals(
+        Duration.ofNanos(500_000L),
+        config.maxPyjinnTimePerCycle(tempDir.resolve("sub/a.pyj"), "sub/a.pyj"));
+    assertEquals(
+        Duration.ofMillis(500),
+        config.maxPyjinnGlobalTime(tempDir.resolve("sub/a.pyj"), "sub/a.pyj"));
+
+    // Explicit null overrides inherited global limit to unlimited while retaining cycle limit.
+    assertEquals(
+        Duration.ofNanos(500_000L),
+        config.maxPyjinnTimePerCycle(
+            tempDir.resolve("sub/unlimited_global.pyj"), "sub/unlimited_global.pyj"));
+    assertNull(
+        config.maxPyjinnGlobalTime(
+            tempDir.resolve("sub/unlimited_global.pyj"), "sub/unlimited_global.pyj"));
+
+    // Both explicitly null -> completely unlimited.
+    assertNull(
+        config.maxPyjinnTimePerCycle(
+            tempDir.resolve("sub/unlimited_all.pyj"), "sub/unlimited_all.pyj"));
+    assertNull(
+        config.maxPyjinnGlobalTime(
+            tempDir.resolve("sub/unlimited_all.pyj"), "sub/unlimited_all.pyj"));
+
+    // Zero (int and float) maps to Duration.ZERO.
+    assertEquals(
+        Duration.ZERO,
+        config.maxPyjinnTimePerCycle(tempDir.resolve("sub/zero.pyj"), "sub/zero.pyj"));
+    assertEquals(
+        Duration.ZERO, config.maxPyjinnGlobalTime(tempDir.resolve("sub/zero.pyj"), "sub/zero.pyj"));
+
+    // Sub-nanosecond positive value clamps to 1ns (never silently becomes Duration.ZERO);
+    // scientific notation parses cleanly.
+    assertEquals(
+        Duration.ofNanos(1),
+        config.maxPyjinnTimePerCycle(tempDir.resolve("sub/tiny.pyj"), "sub/tiny.pyj"));
+    assertEquals(
+        Duration.ofMillis(150),
+        config.maxPyjinnGlobalTime(tempDir.resolve("sub/tiny.pyj"), "sub/tiny.pyj"));
+
+    // Invalid time limits fail closed to Duration.ZERO and report an error.
+    for (String bad :
+        List.of(
+            "bad_neg.pyj",
+            "bad_neg_float.pyj",
+            "bad_str.pyj",
+            "bad_bool.pyj",
+            "bad_overflow.pyj")) {
+      var resolved = perms.resolveTimeLimit(tempDir.resolve(bad), bad);
+      assertTrue(resolved.failedClosed(), "Expected fail-closed for " + bad);
+      assertFalse(resolved.audit());
+      assertEquals(Duration.ZERO, resolved.maxTimePerCycle());
+      assertEquals(Duration.ZERO, resolved.effectiveMaxGlobalTime());
+
+      var queue = new SystemMessageQueue();
+      perms.createTimeLimitPolicyForScript(tempDir.resolve(bad), bad, queue);
+      Message errorMsg = queue.poll();
+      assertNotNull(errorMsg, "Expected fail-closed error message for " + bad);
+      assertTrue(errorMsg.value().contains("failed closed"));
+    }
+
+    // Separate config without global limit: global falls back to per-cycle, and null per-cycle
+    // overrides both to unlimited.
+    Path fbDir = Files.createDirectories(tempDir.resolve("fallback"));
+    var cycleFallbackConfig =
+        loadConfig(
+            fbDir,
+            """
+            permissions[**] = {
+              "max_pyjinn_milliseconds_per_cycle": 20
+            }
+            permissions[unbounded.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": null
+            }
+            permissions[global_only.pyj] = {
+              "max_pyjinn_milliseconds_per_cycle": null,
+              "max_pyjinn_global_milliseconds": 75.25
+            }
+            """);
+    assertTrue(cycleFallbackConfig.loadErrors().isEmpty());
+    assertEquals(
+        Duration.ofMillis(20),
+        cycleFallbackConfig.maxPyjinnTimePerCycle(fbDir.resolve("a.pyj"), "a.pyj"));
+    assertEquals(
+        Duration.ofMillis(20),
+        cycleFallbackConfig.maxPyjinnGlobalTime(fbDir.resolve("a.pyj"), "a.pyj"));
+    assertNull(
+        cycleFallbackConfig.maxPyjinnTimePerCycle(
+            fbDir.resolve("unbounded.pyj"), "unbounded.pyj"));
+    assertNull(
+        cycleFallbackConfig.maxPyjinnGlobalTime(fbDir.resolve("unbounded.pyj"), "unbounded.pyj"));
+    assertNull(
+        cycleFallbackConfig.maxPyjinnTimePerCycle(
+            fbDir.resolve("global_only.pyj"), "global_only.pyj"));
+    assertEquals(
+        Duration.ofNanos(75_250_000L),
+        cycleFallbackConfig.maxPyjinnGlobalTime(
+            fbDir.resolve("global_only.pyj"), "global_only.pyj"));
   }
 }

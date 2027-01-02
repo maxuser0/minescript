@@ -16,6 +16,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -377,6 +378,33 @@ public class Config {
    */
   public long maxPyjinnGlobalInstructions(Path scriptPath, String fallbackName) {
     return permissionsConfig.resolveMaxPyjinnGlobalInstructions(scriptPath, fallbackName);
+  }
+
+  /**
+   * Resolves the maximum wall-clock duration allowed per Pyjinn VM execution cycle for the given
+   * script (configured via {@code max_pyjinn_milliseconds_per_cycle}), or {@link
+   * Script#UNLIMITED_TIME} ({@code null}) if unlimited.
+   *
+   * @param scriptPath on-disk path of the script, or {@code null} for virtual/embedded scripts.
+   * @param fallbackName script name used when {@code scriptPath} is {@code null}.
+   * @return The maximum wall-clock duration per cycle, or {@code null} if unlimited.
+   */
+  public Duration maxPyjinnTimePerCycle(Path scriptPath, String fallbackName) {
+    return permissionsConfig.resolveMaxPyjinnTimePerCycle(scriptPath, fallbackName);
+  }
+
+  /**
+   * Resolves the maximum wall-clock duration allowed for top-level global statements for the given
+   * script (configured via {@code max_pyjinn_global_milliseconds}), falling back to {@link
+   * #maxPyjinnTimePerCycle} when not explicitly configured, or {@link Script#UNLIMITED_TIME} ({@code
+   * null}) if unlimited.
+   *
+   * @param scriptPath on-disk path of the script, or {@code null} for virtual/embedded scripts.
+   * @param fallbackName script name used when {@code scriptPath} is {@code null}.
+   * @return The maximum wall-clock duration for global statements, or {@code null} if unlimited.
+   */
+  public Duration maxPyjinnGlobalTime(Path scriptPath, String fallbackName) {
+    return permissionsConfig.resolveMaxPyjinnGlobalTime(scriptPath, fallbackName);
   }
 
   /**

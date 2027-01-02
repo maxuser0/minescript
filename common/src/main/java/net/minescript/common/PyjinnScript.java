@@ -7,6 +7,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.gson.JsonElement;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,11 +34,19 @@ public class PyjinnScript {
   private static class PyjinnTask implements Task {
     private final Map<Long, Callback> callbackMap = new HashMap<>();
     private final SystemMessageQueue systemMessageQueue;
+    private final PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy;
+    private final PermissionsConfig.TimeLimitPolicy timeLimitPolicy;
 
     public record Callback(Script.Environment env, Script.Function function) {}
 
-    public PyjinnTask(SystemMessageQueue systemMessageQueue) {
+    public PyjinnTask(
+        SystemMessageQueue systemMessageQueue,
+        PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+        PermissionsConfig.TimeLimitPolicy timeLimitPolicy) {
       this.systemMessageQueue = systemMessageQueue;
+      this.instructionLimitPolicy =
+          Objects.requireNonNull(instructionLimitPolicy, "instructionLimitPolicy");
+      this.timeLimitPolicy = Objects.requireNonNull(timeLimitPolicy, "timeLimitPolicy");
     }
 
     // TODO(maxuser): Does Task::run make sense for Pyjinn script jobs?
@@ -58,10 +67,16 @@ public class PyjinnScript {
       }
       var script = callback.env.script();
       try {
-        callback.function.call(callback.env, scriptValue.get());
+        Minescript.runPyjinnCallback(
+            script,
+            instructionLimitPolicy,
+            timeLimitPolicy,
+            () -> callback.function.call(callback.env, scriptValue.get()));
       } catch (Exception e) {
         ScriptExceptionHandler.reportException(systemMessageQueue, e);
-        if (ScriptExceptionHandler.containsInstructionLimitExceeded(e)) {
+        if (ScriptExceptionHandler.containsTimeLimitExceeded(e)) {
+          script.exit(3);
+        } else if (ScriptExceptionHandler.containsInstructionLimitExceeded(e)) {
           script.exit(2);
         } else if (ScriptExceptionHandler.containsJavaAccessDenied(e)) {
           script.exit(1);
@@ -120,6 +135,14 @@ public class PyjinnScript {
       return script;
     }
 
+    PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy() {
+      return task.instructionLimitPolicy;
+    }
+
+    PermissionsConfig.TimeLimitPolicy timeLimitPolicy() {
+      return task.timeLimitPolicy;
+    }
+
     @Override
     protected void start() {
       setState(JobState.RUNNING);
@@ -132,7 +155,13 @@ public class PyjinnScript {
       } catch (Exception e) {
         isRunningScriptGlobals = false;
         ScriptExceptionHandler.reportException(systemMessageQueue, e);
-        script.exit(ScriptExceptionHandler.containsInstructionLimitExceeded(e) ? 2 : 1);
+        if (ScriptExceptionHandler.containsTimeLimitExceeded(e)) {
+          script.exit(3);
+        } else if (ScriptExceptionHandler.containsInstructionLimitExceeded(e)) {
+          script.exit(2);
+        } else {
+          script.exit(1);
+        }
         return;
       }
 
@@ -271,6 +300,11 @@ public class PyjinnScript {
             .permissionsConfig()
             .createInstructionLimitPolicyForScript(
                 boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    var timeLimitPolicy =
+        config
+            .permissionsConfig()
+            .createTimeLimitPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
     return createJob(
         jobId,
         parentJobId,
@@ -282,6 +316,7 @@ public class PyjinnScript {
         accessPolicy,
         eventAccessPolicy,
         instructionLimitPolicy,
+        timeLimitPolicy,
         autoExit,
         doneCallback);
   }
@@ -317,6 +352,43 @@ public class PyjinnScript {
         accessPolicy,
         eventAccessPolicy,
         PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle),
+        PermissionsConfig.TimeLimitPolicy.unlimited(),
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      Duration maxTimePerCycle,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
+    String fallbackName =
+        boundCommand.command().length > 0 ? boundCommand.command()[0] : "<stdin>";
+    var eventAccessPolicy =
+        config
+            .permissionsConfig()
+            .createEventAccessPolicyForScript(
+                boundCommand.scriptPath(), fallbackName, systemMessageQueue);
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
+        PermissionsConfig.InstructionLimitPolicy.unlimited(),
+        PermissionsConfig.TimeLimitPolicy.enforcing(maxTimePerCycle),
         autoExit,
         doneCallback);
   }
@@ -346,6 +418,7 @@ public class PyjinnScript {
         accessPolicy,
         eventAccessPolicy,
         PermissionsConfig.InstructionLimitPolicy.enforcing(maxInstructionsPerCycle),
+        PermissionsConfig.TimeLimitPolicy.unlimited(),
         autoExit,
         doneCallback);
   }
@@ -364,6 +437,37 @@ public class PyjinnScript {
       boolean autoExit,
       Runnable doneCallback)
       throws Exception {
+    return createJob(
+        jobId,
+        parentJobId,
+        boundCommand,
+        scriptCode,
+        config,
+        systemMessageQueue,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
+        instructionLimitPolicy,
+        PermissionsConfig.TimeLimitPolicy.unlimited(),
+        autoExit,
+        doneCallback);
+  }
+
+  public static PyjinnJob createJob(
+      int jobId,
+      Optional<Integer> parentJobId,
+      ScriptConfig.BoundCommand boundCommand,
+      String scriptCode,
+      Config config,
+      SystemMessageQueue systemMessageQueue,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
+      PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+      PermissionsConfig.TimeLimitPolicy timeLimitPolicy,
+      boolean autoExit,
+      Runnable doneCallback)
+      throws Exception {
     var script =
         loadScript(
             boundCommand.command(),
@@ -372,13 +476,14 @@ public class PyjinnScript {
             nameMappings,
             accessPolicy,
             eventAccessPolicy,
-            instructionLimitPolicy);
+            instructionLimitPolicy,
+            timeLimitPolicy);
     var job =
         new PyjinnJob(
             jobId,
             parentJobId,
             boundCommand,
-            new PyjinnTask(systemMessageQueue),
+            new PyjinnTask(systemMessageQueue, instructionLimitPolicy, timeLimitPolicy),
             script,
             config,
             systemMessageQueue,
@@ -542,6 +647,27 @@ public class PyjinnScript {
       PermissionsConfig.EventAccessPolicy eventAccessPolicy,
       PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy)
       throws Exception {
+    return loadScript(
+        argv,
+        scriptCode,
+        pyjinnImportPath,
+        nameMappings,
+        accessPolicy,
+        eventAccessPolicy,
+        instructionLimitPolicy,
+        PermissionsConfig.TimeLimitPolicy.unlimited());
+  }
+
+  public static Script loadScript(
+      String[] argv,
+      String scriptCode,
+      ImmutableList<FilePattern> pyjinnImportPath,
+      NameMappings nameMappings,
+      JavaAccessPolicy accessPolicy,
+      PermissionsConfig.EventAccessPolicy eventAccessPolicy,
+      PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+      PermissionsConfig.TimeLimitPolicy timeLimitPolicy)
+      throws Exception {
     final String scriptFilename;
     if (argv[0].toLowerCase().endsWith(".pyj")) {
       scriptFilename = argv[0];
@@ -562,7 +688,7 @@ public class PyjinnScript {
             .toRuntimeFieldName(nameMappings::getRuntimeFieldName)
             .toRuntimeMethodNames(nameMappings::getRuntimeMethodNames)
             .accessPolicy(accessPolicy);
-    Objects.requireNonNull(instructionLimitPolicy, "instructionLimitPolicy").applyTo(scriptBuilder);
+    PermissionsConfig.applyExecutionLimits(scriptBuilder, instructionLimitPolicy, timeLimitPolicy);
     var script = scriptBuilder.build();
 
     script.vars.__setitem__("sys_version", Script.versionInfo().toString());

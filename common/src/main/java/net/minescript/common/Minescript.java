@@ -31,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,6 +40,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -95,12 +97,14 @@ import net.minescript.common.mappings.*;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.sdl.SDLKeyboard;
+import org.pyjinn.interpreter.InstructionLimitExceededException;
 import org.pyjinn.interpreter.JavaAccessDeniedException;
 import org.pyjinn.interpreter.JavaAccessDeniedHandler;
 import org.pyjinn.interpreter.JavaAccessPolicy;
 import org.pyjinn.interpreter.JavaAccessPolicy.AccessKind;
 import org.pyjinn.interpreter.JavaAccessPolicy.AccessRequest;
 import org.pyjinn.interpreter.Script;
+import org.pyjinn.interpreter.TimeLimitExceededException;
 
 public class Minescript {
   static final Logger LOGGER = LogManager.getLogger();
@@ -959,6 +963,11 @@ public class Minescript {
             .permissionsConfig()
             .createInstructionLimitPolicyForScript(
                 /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
+    var timeLimitPolicy =
+        config
+            .permissionsConfig()
+            .createTimeLimitPolicyForScript(
+                /* scriptPath= */ null, normalizedScriptName, systemMessageQueue);
     return PyjinnScript.loadScript(
         argv,
         scriptCode,
@@ -966,7 +975,8 @@ public class Minescript {
         mappingsLoader.get(),
         accessPolicy,
         eventAccessPolicy,
-        instructionLimitPolicy);
+        instructionLimitPolicy,
+        timeLimitPolicy);
   }
 
   private static boolean checkMinescriptDir() {
@@ -1618,7 +1628,40 @@ public class Minescript {
   }
 
   private static LevelRenderContext levelRenderContext = null;
-  private static List<Script.ExecutionCycle> renderExecutionCycles = null;
+  private static PyjinnCycleScope renderExecutionCycles = null;
+
+  private static final ThreadLocal<Deque<PyjinnCycleScope>> activePyjinnCycleScopes =
+      ThreadLocal.withInitial(ArrayDeque::new);
+
+  private static final class TimedScriptBudget {
+    final Script script;
+    final PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy;
+    final PermissionsConfig.TimeLimitPolicy timeLimitPolicy;
+    final long maxTimePerCycleNanos;
+    final long maxInstructionsPerCycle;
+    long totalElapsedNanos = 0;
+    long totalInstructions = 0;
+    int callbackCount = 0;
+    boolean inCallback = false;
+
+    TimedScriptBudget(
+        Script script,
+        PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+        PermissionsConfig.TimeLimitPolicy timeLimitPolicy) {
+      this.script = script;
+      this.instructionLimitPolicy = instructionLimitPolicy;
+      this.timeLimitPolicy = timeLimitPolicy;
+      Duration maxTime = script.maxTimePerCycle();
+      this.maxTimePerCycleNanos = maxTime != null ? maxTime.toNanos() : -1L;
+      this.maxInstructionsPerCycle = script.maxInstructionsPerCycle();
+    }
+  }
+
+  private static final class PyjinnCycleScope {
+    List<Script.ExecutionCycle> instructionOnlyCycles;
+    IdentityHashMap<Script, TimedScriptBudget> timedBudgets;
+    boolean closed;
+  }
 
   public static void onRenderBegin(LevelRenderContext context) {
     if (config != null && config.debugOutput()) {
@@ -1648,40 +1691,184 @@ public class Minescript {
     }
   }
 
-  private static List<Script.ExecutionCycle> openPyjinnExecutionCycles() {
-    List<Script.ExecutionCycle> cycles = null;
+  private static TimedScriptBudget findActiveTimedBudget(Script script) {
+    Deque<PyjinnCycleScope> stack = activePyjinnCycleScopes.get();
+    for (PyjinnCycleScope scope : stack) {
+      if (scope.timedBudgets != null) {
+        TimedScriptBudget budget = scope.timedBudgets.get(script);
+        if (budget != null) {
+          return budget;
+        }
+      }
+    }
+    return null;
+  }
+
+  static void runPyjinnCallback(
+      Script script,
+      PermissionsConfig.InstructionLimitPolicy instructionLimitPolicy,
+      PermissionsConfig.TimeLimitPolicy timeLimitPolicy,
+      Runnable invocation) {
+    if (script.maxTimePerCycle() == Script.UNLIMITED_TIME) {
+      invocation.run();
+      return;
+    }
+    TimedScriptBudget budget = findActiveTimedBudget(script);
+    if (budget == null || budget.inCallback) {
+      invocation.run();
+      return;
+    }
+
+    if (!timeLimitPolicy.audit()
+        && budget.maxTimePerCycleNanos > 0
+        && budget.totalElapsedNanos >= budget.maxTimePerCycleNanos) {
+      throw new TimeLimitExceededException(script.maxTimePerCycle());
+    }
+    if (!instructionLimitPolicy.audit()
+        && budget.maxInstructionsPerCycle > 0
+        && budget.totalInstructions >= budget.maxInstructionsPerCycle) {
+      throw new InstructionLimitExceededException(budget.maxInstructionsPerCycle);
+    }
+
+    budget.inCallback = true;
+    boolean prevSuppressTime = timeLimitPolicy.setSuppressPerCallbackAudit(true);
+    boolean prevSuppressInstr = instructionLimitPolicy.setSuppressPerCallbackAudit(true);
+    Script.ExecutionCycle cycle = script.openExecutionCycle();
+    RuntimeException thrown = null;
+    try {
+      invocation.run();
+    } catch (RuntimeException e) {
+      thrown = e;
+    } finally {
+      try {
+        cycle.close();
+      } finally {
+        timeLimitPolicy.setSuppressPerCallbackAudit(prevSuppressTime);
+        instructionLimitPolicy.setSuppressPerCallbackAudit(prevSuppressInstr);
+        budget.inCallback = false;
+        budget.totalElapsedNanos += cycle.elapsedTime().toNanos();
+        budget.totalInstructions += cycle.instructionsExecuted();
+        budget.callbackCount++;
+      }
+    }
+
+    if (thrown != null
+        && (ScriptExceptionHandler.containsTimeLimitExceeded(thrown)
+            || ScriptExceptionHandler.containsInstructionLimitExceeded(thrown))) {
+      throw thrown;
+    }
+    if (!timeLimitPolicy.audit()
+        && budget.maxTimePerCycleNanos >= 0
+        && (budget.maxTimePerCycleNanos == 0
+            ? budget.totalInstructions > 0
+            : budget.totalElapsedNanos >= budget.maxTimePerCycleNanos)) {
+      throw new TimeLimitExceededException(script.maxTimePerCycle());
+    }
+    if (!instructionLimitPolicy.audit()
+        && budget.maxInstructionsPerCycle >= 0
+        && budget.totalInstructions > budget.maxInstructionsPerCycle) {
+      throw new InstructionLimitExceededException(budget.maxInstructionsPerCycle);
+    }
+    if (thrown != null) {
+      throw thrown;
+    }
+  }
+
+  private static PyjinnCycleScope openPyjinnExecutionCycles() {
+    PyjinnCycleScope scope = null;
     try {
       for (var job : jobs.getMap().values()) {
         if (job instanceof PyjinnScript.PyjinnJob pyjinnJob) {
           var script = pyjinnJob.script();
-          if (script.maxInstructionsPerCycle() != Script.UNLIMITED_INSTRUCTIONS) {
-            if (cycles == null) {
-              cycles = new ArrayList<>();
+          if (script.maxTimePerCycle() != Script.UNLIMITED_TIME) {
+            if (findActiveTimedBudget(script) == null) {
+              if (scope == null) {
+                scope = new PyjinnCycleScope();
+              }
+              if (scope.timedBudgets == null) {
+                scope.timedBudgets = new IdentityHashMap<>();
+              }
+              scope.timedBudgets.put(
+                  script,
+                  new TimedScriptBudget(
+                      script, pyjinnJob.instructionLimitPolicy(), pyjinnJob.timeLimitPolicy()));
             }
-            cycles.add(script.openExecutionCycle());
+          } else if (script.maxInstructionsPerCycle() != Script.UNLIMITED_INSTRUCTIONS) {
+            if (scope == null) {
+              scope = new PyjinnCycleScope();
+            }
+            if (scope.instructionOnlyCycles == null) {
+              scope.instructionOnlyCycles = new ArrayList<>();
+            }
+            scope.instructionOnlyCycles.add(script.openExecutionCycle());
           }
         }
       }
-      return cycles;
+      if (scope != null) {
+        activePyjinnCycleScopes.get().push(scope);
+      }
+      return scope;
     } catch (RuntimeException e) {
-      closePyjinnExecutionCycles(cycles);
+      closePyjinnExecutionCycles(scope);
       throw e;
     }
   }
 
-  private static void closePyjinnExecutionCycles(List<Script.ExecutionCycle> cycles) {
-    if (cycles == null) {
+  private static void closePyjinnExecutionCycles(PyjinnCycleScope scope) {
+    if (scope == null || scope.closed) {
       return;
     }
+    scope.closed = true;
+    Deque<PyjinnCycleScope> stack = activePyjinnCycleScopes.get();
+    stack.removeFirstOccurrence(scope);
+    if (stack.isEmpty()) {
+      activePyjinnCycleScopes.remove();
+    }
+
     RuntimeException firstException = null;
-    for (var cycle : cycles) {
-      try {
-        cycle.close();
-      } catch (RuntimeException e) {
-        if (firstException == null) {
-          firstException = e;
-        } else {
-          firstException.addSuppressed(e);
+    if (scope.instructionOnlyCycles != null) {
+      for (var cycle : scope.instructionOnlyCycles) {
+        try {
+          cycle.close();
+        } catch (RuntimeException e) {
+          if (firstException == null) {
+            firstException = e;
+          } else {
+            firstException.addSuppressed(e);
+          }
+        }
+      }
+    }
+    if (scope.timedBudgets != null) {
+      for (TimedScriptBudget budget : scope.timedBudgets.values()) {
+        if (budget.callbackCount == 0) {
+          continue;
+        }
+        try {
+          if (budget.timeLimitPolicy.audit()
+              && budget.maxTimePerCycleNanos >= 0
+              && (budget.maxTimePerCycleNanos == 0
+                  ? budget.totalInstructions > 0
+                  : budget.totalElapsedNanos >= budget.maxTimePerCycleNanos)) {
+            budget.timeLimitPolicy.recordExceededCycle(
+                /* isGlobal= */ false,
+                Duration.ofNanos(budget.totalElapsedNanos),
+                budget.script.maxTimePerCycle());
+          }
+          if (budget.instructionLimitPolicy.audit()
+              && budget.maxInstructionsPerCycle >= 0
+              && budget.totalInstructions > budget.maxInstructionsPerCycle) {
+            budget.instructionLimitPolicy.recordExceededCycle(
+                /* isGlobal= */ false,
+                budget.totalInstructions,
+                budget.maxInstructionsPerCycle);
+          }
+        } catch (RuntimeException e) {
+          if (firstException == null) {
+            firstException = e;
+          } else {
+            firstException.addSuppressed(e);
+          }
         }
       }
     }
