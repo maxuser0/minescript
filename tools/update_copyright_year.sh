@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: © 2022-2026 Greg Christiana <maxuser@minescript.net>
+# SPDX-FileCopyrightText: © 2022-2027 Greg Christiana <maxuser@minescript.net>
 # SPDX-License-Identifier: MIT
 
 # Update copyright year(s) in source files.
@@ -11,8 +11,8 @@
 # -n: dry run which prints, but does not execute, git commands
 #
 # Example:
-#   ./tools/update_copyright_year.sh -n 2022-2025 2022-2026  # dry run
-#   ./tools/update_copyright_year.sh 2022-2025 2022-2026  # real run
+#   ./tools/update_copyright_year.sh -n 2022-2025 2022-2027  # dry run
+#   ./tools/update_copyright_year.sh 2022-2025 2022-2027  # real run
 
 dry_run=0
 if [ "$1" = "-n" ]; then

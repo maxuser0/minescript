@@ -1,5 +1,5 @@
 #!/bin/bash
-# SPDX-FileCopyrightText: © 2022-2026 Greg Christiana <maxuser@minescript.net>
+# SPDX-FileCopyrightText: © 2022-2027 Greg Christiana <maxuser@minescript.net>
 # SPDX-License-Identifier: MIT
 
 set -e  # exit on error
